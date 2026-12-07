@@ -1,0 +1,30 @@
+cmake_minimum_required(VERSION 3.20)
+project(navpod LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(NAVPOD_ENABLE_SANITIZERS "Enable ASan and UBSan on host builds" ON)
+
+add_library(navpod_core INTERFACE)
+target_include_directories(navpod_core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+
+function(navpod_apply_warnings target)
+    target_compile_options(${target} PRIVATE
+        -Wall -Wextra -Wpedantic -Werror
+        -Wconversion -Wsign-conversion -Wshadow
+        -fno-exceptions -fno-rtti
+    )
+    if(NAVPOD_ENABLE_SANITIZERS)
+        target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(${target} PRIVATE -fsanitize=address,undefined)
+    endif()
+endfunction()
+
+enable_testing()
+
+add_executable(test_ring_buffer tests/test_ring_buffer.cpp)
+target_link_libraries(test_ring_buffer PRIVATE navpod_core)
+navpod_apply_warnings(test_ring_buffer)
+add_test(NAME ring_buffer COMMAND test_ring_buffer)
