@@ -28,3 +28,8 @@ add_executable(test_ring_buffer tests/test_ring_buffer.cpp)
 target_link_libraries(test_ring_buffer PRIVATE navpod_core)
 navpod_apply_warnings(test_ring_buffer)
 add_test(NAME ring_buffer COMMAND test_ring_buffer)
+
+add_executable(test_spoof_detector tests/test_spoof_detector.cpp)
+target_link_libraries(test_spoof_detector PRIVATE navpod_core)
+navpod_apply_warnings(test_spoof_detector)
+add_test(NAME spoof_detector COMMAND test_spoof_detector)
