@@ -33,3 +33,8 @@ add_executable(test_spoof_detector tests/test_spoof_detector.cpp)
 target_link_libraries(test_spoof_detector PRIVATE navpod_core)
 navpod_apply_warnings(test_spoof_detector)
 add_test(NAME spoof_detector COMMAND test_spoof_detector)
+
+add_executable(test_dead_reckoning tests/test_dead_reckoning.cpp)
+target_link_libraries(test_dead_reckoning PRIVATE navpod_core)
+navpod_apply_warnings(test_dead_reckoning)
+add_test(NAME dead_reckoning COMMAND test_dead_reckoning)
