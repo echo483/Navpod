@@ -38,3 +38,13 @@ add_executable(test_dead_reckoning tests/test_dead_reckoning.cpp)
 target_link_libraries(test_dead_reckoning PRIVATE navpod_core)
 navpod_apply_warnings(test_dead_reckoning)
 add_test(NAME dead_reckoning COMMAND test_dead_reckoning)
+
+add_executable(test_mavlink_v2 tests/test_mavlink_v2.cpp)
+target_link_libraries(test_mavlink_v2 PRIVATE navpod_core)
+navpod_apply_warnings(test_mavlink_v2)
+add_test(NAME mavlink_v2 COMMAND test_mavlink_v2)
+
+add_executable(test_metrics tests/test_metrics.cpp)
+target_link_libraries(test_metrics PRIVATE navpod_core)
+navpod_apply_warnings(test_metrics)
+add_test(NAME metrics COMMAND test_metrics)
