@@ -48,3 +48,8 @@ add_executable(test_metrics tests/test_metrics.cpp)
 target_link_libraries(test_metrics PRIVATE navpod_core)
 navpod_apply_warnings(test_metrics)
 add_test(NAME metrics COMMAND test_metrics)
+
+add_executable(test_ism330dhcx tests/test_ism330dhcx.cpp)
+target_link_libraries(test_ism330dhcx PRIVATE navpod_core)
+navpod_apply_warnings(test_ism330dhcx)
+add_test(NAME ism330dhcx COMMAND test_ism330dhcx)

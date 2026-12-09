@@ -95,6 +95,19 @@ struct MsgCommandAck {
     uint8_t target_component;
 };
 
+struct MsgOpticalFlow {
+    uint64_t time_usec;
+    float flow_comp_m_x;
+    float flow_comp_m_y;
+    float ground_distance;
+    int16_t flow_x;
+    int16_t flow_y;
+    uint8_t sensor_id;
+    uint8_t quality;
+    float flow_rate_x;  // rad/s raw (v2 extension, before gyro subtraction)
+    float flow_rate_y;  // rad/s raw (v2 extension, before gyro subtraction)
+};
+
 struct MsgOpticalFlowRad {
     uint64_t time_usec;
     uint32_t integration_time_us;
@@ -110,10 +123,22 @@ struct MsgOpticalFlowRad {
     uint8_t quality;
 };
 
+struct MsgRangefinder {
+    float distance;  // meters (downward slant range)
+    float voltage;   // volts
+};
+
 struct MsgNamedValueFloat {
     uint32_t time_boot_ms;
     float value;
     std::array<char, 10> name;
+};
+
+struct MsgStatusText {
+    uint8_t severity;
+    std::array<char, 50> text;
+    uint16_t id;
+    uint8_t chunk_seq;
 };
 
 static_assert(std::is_trivially_copyable_v<MsgHeartbeat>);
@@ -122,8 +147,11 @@ static_assert(std::is_trivially_copyable_v<MsgAttitude>);
 static_assert(std::is_trivially_copyable_v<MsgGlobalPositionInt>);
 static_assert(std::is_trivially_copyable_v<MsgCommandLong>);
 static_assert(std::is_trivially_copyable_v<MsgCommandAck>);
+static_assert(std::is_trivially_copyable_v<MsgOpticalFlow>);
 static_assert(std::is_trivially_copyable_v<MsgOpticalFlowRad>);
+static_assert(std::is_trivially_copyable_v<MsgRangefinder>);
 static_assert(std::is_trivially_copyable_v<MsgNamedValueFloat>);
+static_assert(std::is_trivially_copyable_v<MsgStatusText>);
 
 // ============================================================================
 // Typed Encoders (pass optional TxLinkStats* for transfer observability)
@@ -416,6 +444,24 @@ static_assert(std::is_trivially_copyable_v<MsgNamedValueFloat>);
     return true;
 }
 
+[[nodiscard]] inline bool decode_optical_flow(const Frame& f, MsgOpticalFlow& out) noexcept {
+    if (f.msgid != kMsgOpticalFlow) {
+        return false;
+    }
+    const uint8_t* p = f.payload.data();
+    out.time_usec = get_u64_le(p + 0);
+    out.flow_comp_m_x = get_f32_le(p + 8);
+    out.flow_comp_m_y = get_f32_le(p + 12);
+    out.ground_distance = get_f32_le(p + 16);
+    out.flow_x = get_i16_le(p + 20);
+    out.flow_y = get_i16_le(p + 22);
+    out.sensor_id = p[24];
+    out.quality = p[25];
+    out.flow_rate_x = get_f32_le(p + 26);
+    out.flow_rate_y = get_f32_le(p + 30);
+    return true;
+}
+
 [[nodiscard]] inline bool decode_optical_flow_rad(const Frame& f, MsgOpticalFlowRad& out) noexcept {
     if (f.msgid != kMsgOpticalFlowRad) {
         return false;
@@ -436,6 +482,16 @@ static_assert(std::is_trivially_copyable_v<MsgNamedValueFloat>);
     return true;
 }
 
+[[nodiscard]] inline bool decode_rangefinder(const Frame& f, MsgRangefinder& out) noexcept {
+    if (f.msgid != kMsgRangefinder) {
+        return false;
+    }
+    const uint8_t* p = f.payload.data();
+    out.distance = get_f32_le(p + 0);
+    out.voltage = get_f32_le(p + 4);
+    return true;
+}
+
 [[nodiscard]] inline bool decode_named_value_float(const Frame& f,
                                                    MsgNamedValueFloat& out) noexcept {
     if (f.msgid != kMsgNamedValueFloat) {
@@ -445,6 +501,18 @@ static_assert(std::is_trivially_copyable_v<MsgNamedValueFloat>);
     out.time_boot_ms = get_u32_le(p + 0);
     out.value = get_f32_le(p + 4);
     std::memcpy(out.name.data(), p + 8, out.name.size());
+    return true;
+}
+
+[[nodiscard]] inline bool decode_statustext(const Frame& f, MsgStatusText& out) noexcept {
+    if (f.msgid != kMsgStatusText) {
+        return false;
+    }
+    const uint8_t* p = f.payload.data();
+    out.severity = p[0];
+    std::memcpy(out.text.data(), p + 1, out.text.size());
+    out.id = get_u16_le(p + 51);
+    out.chunk_seq = p[53];
     return true;
 }
 
@@ -463,6 +531,21 @@ static_assert(std::is_trivially_copyable_v<MsgNamedValueFloat>);
     }
     const float hdop = (raw.eph == 0xFFFFU) ? 99.99f : static_cast<float>(raw.eph) * 0.01f;
     return GpsSample{raw.time_usec, vn, ve, hdop, raw.fix_type};
+}
+
+[[nodiscard]] inline RawFlowSample to_raw_flow_sample(const MsgOpticalFlow& msg,
+                                                      float slant_range_m,
+                                                      uint64_t t_us) noexcept {
+    const float range = (slant_range_m > 0.0f) ? slant_range_m : msg.ground_distance;
+    const uint8_t tof_valid = (range > 0.0f && std::isfinite(range)) ? 1U : 0U;
+    return RawFlowSample{
+        t_us,
+        msg.flow_rate_x,
+        msg.flow_rate_y,
+        range,
+        msg.quality,
+        tof_valid,
+    };
 }
 
 [[nodiscard]] inline RawFlowSample to_raw_flow_sample(const MsgOpticalFlowRad& msg) noexcept {
