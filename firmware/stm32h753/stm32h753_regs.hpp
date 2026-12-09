@@ -10,8 +10,12 @@ namespace navpod::stm32h7 {
 // ============================================================================
 // ARM Cortex-M7 Core Peripherals (SCB, NVIC, CoreDebug, DWT)
 // ============================================================================
+inline constexpr uint32_t kScbCcrAddr        = 0xE000ED14U;
 inline constexpr uint32_t kScbCpacrAddr      = 0xE000ED88U;
+inline constexpr uint32_t kScbIcialluAddr    = 0xE000EF50U;
 inline constexpr uint32_t kNvicIser0Addr     = 0xE000E100U;
+inline constexpr uint32_t kNvicIser1Addr     = 0xE000E104U;
+inline constexpr uint32_t kNvicIprBaseAddr   = 0xE000E400U;
 inline constexpr uint32_t kCoreDebugDemcr    = 0xE000EDFCU;
 inline constexpr uint32_t kDwtCtrlAddr       = 0xE0001000U;
 inline constexpr uint32_t kDwtCyccntAddr     = 0xE0001004U;
@@ -40,6 +44,7 @@ inline constexpr uint32_t kGpioEBase  = kD3Ahb1Base + 0x1000U;
 inline constexpr uint32_t kRccBase    = kD3Ahb1Base + 0x4400U;
 
 inline constexpr uint32_t kTim2Irqn   = 28U;
+inline constexpr uint32_t kUsart3Irqn = 39U;
 
 // ============================================================================
 // Register Maps (verified against stm32h753xx.h via static_assert on offsets)

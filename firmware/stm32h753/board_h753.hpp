@@ -51,20 +51,23 @@ inline void delay_ms(uint32_t ms) noexcept {
 // ============================================================================
 // GPIO Helper & MB1364 User LEDs (LD1 Green=PB0, LD2 Yellow=PE1, LD3 Red=PB14)
 // ============================================================================
-inline void gpio_set_output(stm32h7::GpioRegs* port, uint32_t pin) noexcept {
+inline void gpio_set_output(stm32h7::GpioRegs* port,
+                            uint32_t pin,
+                            uint32_t ospeed = 1U) noexcept {
     port->MODER = (port->MODER & ~(3U << (pin * 2U))) | (1U << (pin * 2U));
     port->OTYPER &= ~(1U << pin);
-    port->OSPEEDR = (port->OSPEEDR & ~(3U << (pin * 2U))) | (2U << (pin * 2U));
+    port->OSPEEDR = (port->OSPEEDR & ~(3U << (pin * 2U))) | ((ospeed & 3U) << (pin * 2U));
     port->PUPDR &= ~(3U << (pin * 2U));
 }
 
 inline void gpio_set_af(stm32h7::GpioRegs* port,
                         uint32_t pin,
                         uint32_t af,
-                        uint32_t pupd = 0U) noexcept {
+                        uint32_t pupd = 0U,
+                        uint32_t ospeed = 1U) noexcept {
     port->MODER = (port->MODER & ~(3U << (pin * 2U))) | (2U << (pin * 2U));
     port->OTYPER &= ~(1U << pin);
-    port->OSPEEDR = (port->OSPEEDR & ~(3U << (pin * 2U))) | (2U << (pin * 2U));
+    port->OSPEEDR = (port->OSPEEDR & ~(3U << (pin * 2U))) | ((ospeed & 3U) << (pin * 2U));
     port->PUPDR = (port->PUPDR & ~(3U << (pin * 2U))) | ((pupd & 3U) << (pin * 2U));
     const uint32_t reg_idx = pin >> 3U;
     const uint32_t shift = (pin & 7U) * 4U;
@@ -117,7 +120,24 @@ inline void usart3_init() noexcept {
     u->PRESC = 0U;
     // Rounded baud divisor: 64,000,000 / 115,200 = 555.56 -> 556 (0.08% error)
     u->BRR = (kSysClkHz + (kUsart3Baud / 2U)) / kUsart3Baud;
-    u->CR1 = (1U << 3U) | (1U << 2U) | (1U << 0U);  // TE | RE | UE
+    u->ICR = 0xFFFFFFFFU;
+    // FIFOEN (bit 29) = 16-byte RX/TX hardware FIFO; TE | RE | UE
+    u->CR1 = (1U << 29U) | (1U << 3U) | (1U << 2U) | (1U << 0U);
+}
+
+inline void nvic_set_priority(uint32_t irqn, uint8_t prio_4bit) noexcept {
+    volatile auto* ipr = reinterpret_cast<volatile uint8_t*>(
+        stm32h7::kNvicIprBaseAddr + irqn);
+    *ipr = static_cast<uint8_t>((prio_4bit & 0x0FU) << 4U);
+}
+
+inline void usart3_enable_rx_irq() noexcept {
+    auto* u = stm32h7::usart3();
+    u->ICR = 0x0FU;         // clear PE | FE | NE | ORE
+    u->CR1 |= (1U << 5U);   // RXNEIE / RXFNEIE
+    nvic_set_priority(stm32h7::kUsart3Irqn, 1U);  // preempts TIM2 (prio 2) to prevent UART ORE
+    stm32h7::reg32(stm32h7::kNvicIser1Addr) = (1U << (stm32h7::kUsart3Irqn - 32U));
+    asm volatile("dsb" ::: "memory");
 }
 
 inline void usart3_write(const uint8_t* data, std::size_t len) noexcept {
@@ -146,11 +166,13 @@ public:
         r->APB2ENR |= (1U << 12U);  // SPI1EN
         (void)r->APB2ENR;
 
-        // Configure SPI1 pins (AF5) + software CS (PD14 idle HIGH)
-        gpio_set_af(stm32h7::gpioa(), 5U, 5U);       // PA5 = SCK
-        gpio_set_af(stm32h7::gpioa(), 6U, 5U, 1U);   // PA6 = MISO (weak pull-up)
-        gpio_set_af(stm32h7::gpiob(), 5U, 5U);       // PB5 = MOSI
-        gpio_set_output(stm32h7::gpiod(), 14U);      // PD14 = CS
+        // Configure SPI1 pins (AF5) + software CS (PD14 idle HIGH).
+        // Use OSPEEDR=0 (Low, ~12 MHz edge rate) for 2 MHz SPI over jumper wires to prevent
+        // fast-edge capacitive crosstalk onto CS (measured 42 ns glitch at OSPEEDR=2).
+        gpio_set_af(stm32h7::gpioa(), 5U, 5U, 0U, 0U);   // PA5 = SCK
+        gpio_set_af(stm32h7::gpioa(), 6U, 5U, 1U, 0U);   // PA6 = MISO (weak pull-up)
+        gpio_set_af(stm32h7::gpiob(), 5U, 5U, 0U, 0U);   // PB5 = MOSI
+        gpio_set_output(stm32h7::gpiod(), 14U, 0U);      // PD14 = CS
         cs_high();
 
         auto* s = stm32h7::spi1();
@@ -249,7 +271,8 @@ inline void tim2_start_200hz() noexcept {
     t->SR = 0U;       // clear UIF set by UG
     t->DIER = 1U;     // UIE: enable update interrupt
 
-    // Enable TIM2_IRQn (28) in Cortex-M7 NVIC ISER0
+    // Enable TIM2_IRQn (28) in Cortex-M7 NVIC ISER0 (priority 2, preemptable by USART3 RX prio 1)
+    nvic_set_priority(stm32h7::kTim2Irqn, 2U);
     stm32h7::reg32(stm32h7::kNvicIser0Addr) = (1U << stm32h7::kTim2Irqn);
     t->CR1 = 1U;      // CEN: start timer
 }

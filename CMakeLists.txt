@@ -53,3 +53,16 @@ add_executable(test_ism330dhcx tests/test_ism330dhcx.cpp)
 target_link_libraries(test_ism330dhcx PRIVATE navpod_core)
 navpod_apply_warnings(test_ism330dhcx)
 add_test(NAME ism330dhcx COMMAND test_ism330dhcx)
+
+# Optional microbenchmark target (uses Google Benchmark when libbenchmark-dev is installed)
+find_package(benchmark QUIET)
+add_executable(bench_core bench/bench_core.cpp)
+target_link_libraries(bench_core PRIVATE navpod_core)
+target_compile_options(bench_core PRIVATE
+    -O3 -fno-math-errno -Wall -Wextra -Wpedantic -Werror
+    -Wconversion -Wsign-conversion -Wshadow -fno-exceptions -fno-rtti
+)
+if(benchmark_FOUND)
+    target_compile_definitions(bench_core PRIVATE NAVPOD_HAS_GOOGLE_BENCHMARK=1)
+    target_link_libraries(bench_core PRIVATE benchmark::benchmark)
+endif()

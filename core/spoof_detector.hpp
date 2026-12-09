@@ -2,6 +2,7 @@
 
 #include "core/types.hpp"
 
+#include <cmath>
 #include <cstdint>
 
 namespace navpod {
@@ -10,6 +11,7 @@ struct SpoofConfig {
     float sigma_mps = 0.35f;          // combined GPS + flow velocity 1-sigma (m/s)
     float nis_threshold = 13.82f;     // chi-squared 2-DoF, p = 0.001
     uint64_t gps_timeout_us = 500'000U;
+    uint64_t flow_timeout_us = 500'000U;
     uint32_t trip_count = 5U;         // consecutive bad ticks -> GpsDenied
     uint32_t recover_count = 50U;     // consecutive clean ticks -> Nominal
     uint8_t min_flow_quality = 50U;   // ignore flow when surface is featureless/dark
@@ -32,16 +34,20 @@ public:
             return EwTelemetry{now_us, last_nis_, 0U, state_};
         }
 
-        if (flow.quality < cfg_.min_flow_quality) {
+        const bool flow_stale = (flow.timestamp_us == 0U) ||
+                                ((now_us >= flow.timestamp_us) &&
+                                 ((now_us - flow.timestamp_us) > cfg_.flow_timeout_us));
+        if (flow_stale || flow.quality < cfg_.min_flow_quality) {
             return EwTelemetry{now_us, last_nis_, 0U, state_};
         }
 
         const float rx = gps.vx_mps - flow.vx_mps;
         const float ry = gps.vy_mps - flow.vy_mps;
         const float inv_var = 1.0f / (cfg_.sigma_mps * cfg_.sigma_mps);
-        last_nis_ = (rx * rx + ry * ry) * inv_var;
+        const float nis = (rx * rx + ry * ry) * inv_var;
+        last_nis_ = std::isfinite(nis) ? nis : 999.0f;
 
-        if (last_nis_ > cfg_.nis_threshold) {
+        if (!std::isfinite(nis) || !(nis <= cfg_.nis_threshold)) {
             on_bad_tick();
         } else {
             on_good_tick();

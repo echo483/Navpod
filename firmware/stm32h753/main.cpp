@@ -3,8 +3,10 @@
 #include "core/mavlink_messages.hpp"
 #include "core/metrics.hpp"
 #include "core/ring_buffer.hpp"
+#include "core/spoof_detector.hpp"
 #include "drivers/ism330dhcx.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -20,13 +22,27 @@ struct TimedImuPacket {
 };
 static_assert(std::is_trivially_copyable_v<TimedImuPacket>);
 
-// Lock-free SPSC queue crossing TIM2_IRQHandler (producer) -> main() (consumer)
+// Lock-free SPSC queues crossing hardware ISRs <-> main()
 SpscRingBuffer<TimedImuPacket, 64> g_imu_ring;
+SpscRingBuffer<uint8_t, 512> g_uart_rx_ring;
+SpscRingBuffer<uint8_t, 1024> g_uart_tx_ring;
 Spi1Device g_spi1;
 drivers::Ism330dhcx<Spi1Device> g_imu(g_spi1);
 
 volatile uint32_t g_isr_ticks = 0U;
 volatile uint32_t g_spi_errors = 0U;
+volatile uint32_t g_uart_rx_errors = 0U;
+
+// Non-blocking USART3 TX enqueue: pushes into lock-free SPSC ring and arms TXEIE atomically.
+inline void usart3_write_async(const uint8_t* data, std::size_t len) noexcept {
+    for (std::size_t i = 0U; i < len; ++i) {
+        (void)g_uart_tx_ring.push(data[i]);
+    }
+    auto* u = navpod::stm32h7::usart3();
+    asm volatile("cpsid i" ::: "memory");
+    u->CR1 |= (1U << 7U);  // TXEIE / TXFNFIE: ISR drains ring into 16-byte hardware FIFO
+    asm volatile("cpsie i" ::: "memory");
+}
 
 uint8_t g_mav_seq = 0U;
 uint8_t g_tx_buf[mav::kMaxFrameBytes]{};
@@ -44,7 +60,7 @@ inline void send_heartbeat() noexcept {
     const std::size_t n = mav::encode_heartbeat(
         g_tx_buf, sizeof(g_tx_buf), g_mav_seq++, 1U, 191U, hb, &g_tx_stats);
     if (n > 0U) {
-        usart3_write(g_tx_buf, n);
+        usart3_write_async(g_tx_buf, n);
     }
 }
 
@@ -58,7 +74,7 @@ inline void send_statustext(uint8_t severity, const char* text) noexcept {
         g_tx_buf, sizeof(g_tx_buf), mav::kMsgStatusText, g_mav_seq++, 1U, 191U,
         payload, 54U, &g_tx_stats);
     if (n > 0U) {
-        usart3_write(g_tx_buf, n);
+        usart3_write_async(g_tx_buf, n);
     }
 }
 
@@ -66,7 +82,15 @@ inline void send_named_float(uint32_t boot_ms, const char* name, float value) no
     const std::size_t n = mav::encode_named_value_float(
         g_tx_buf, sizeof(g_tx_buf), g_mav_seq++, 1U, 191U, boot_ms, name, value, &g_tx_stats);
     if (n > 0U) {
-        usart3_write(g_tx_buf, n);
+        usart3_write_async(g_tx_buf, n);
+    }
+}
+
+inline void send_ekf_source_set(uint8_t src_1_to_3, uint8_t confirmation = 0U) noexcept {
+    const std::size_t n = mav::encode_set_ekf_source_set(
+        g_tx_buf, sizeof(g_tx_buf), g_mav_seq++, 1U, 191U, 1U, 1U, src_1_to_3, confirmation, &g_tx_stats);
+    if (n > 0U) {
+        usart3_write_async(g_tx_buf, n);
     }
 }
 
@@ -100,10 +124,36 @@ extern "C" void TIM2_IRQHandler() {
     (void)g_imu_ring.push(pkt);
 }
 
+// USART3 ISR (IRQ 39): full-duplex lock-free RX + TX feeding the 16-byte hardware FIFOs.
+extern "C" void USART3_IRQHandler() {
+    auto* u = navpod::stm32h7::usart3();
+    const uint32_t isr = u->ISR;
+    if ((isr & 0x0FU) != 0U) {  // PE | FE | NE | ORE
+        u->ICR = 0x0FU;
+        g_uart_rx_errors = g_uart_rx_errors + 1U;
+    }
+    while ((u->ISR & (1U << 5U)) != 0U) {  // RXNE / RXFNE
+        const uint8_t b = static_cast<uint8_t>(u->RDR & 0xFFU);
+        (void)g_uart_rx_ring.push(b);
+    }
+    if ((u->CR1 & (1U << 7U)) != 0U) {  // TXEIE / TXFNFIE armed
+        while ((u->ISR & (1U << 7U)) != 0U) {  // TXE / TXFNF (16-byte hardware FIFO)
+            uint8_t tx_b = 0U;
+            if (g_uart_tx_ring.pop(tx_b)) {
+                u->TDR = tx_b;
+            } else {
+                u->CR1 &= ~(1U << 7U);  // ring empty -> disarm TXEIE
+                break;
+            }
+        }
+    }
+}
+
 extern "C" void navpod_main() {
     dwt_init();
     clocks_and_leds_init();
     usart3_init();
+    usart3_enable_rx_irq();  // full-duplex IRQ active before boot banners
     g_spi1.init();
 
     delay_ms(50U);
@@ -151,10 +201,27 @@ extern "C" void navpod_main() {
     led_green(true);
     send_statustext(6U, "NAVPOD: CAL DONE - TIM2 200Hz LIVE");
 
-    // 3. Start 200 Hz hardware timer ISR and drain lock-free SPSC ring in main()
+    // 3. Start 200 Hz hardware timer ISR + USART3 RX IRQ and drain both lock-free SPSC rings
     DeadReckoning dr;
+    SpoofDetector spoof;
+    mav::Parser rx_parser;
+    mav::Frame rx_frame{};
+    GpsSample latest_gps{};
+    FlowSample latest_flow{};
+    bool have_gps = false;
+    bool have_flow = false;
+    bool have_new_gps = false;
+    bool have_new_flow = false;
+    float ap_yaw_rad = 0.0f;  // autopilot heading for body-frame flow -> NED rotation
+
+    EwState prev_ew = EwState::Nominal;
+    uint8_t desired_src = 0U;        // 0=none, 1=SRC1(GPS), 2=SRC2(Flow/DR)
+    bool src_acked = true;
+    uint8_t cmd_confirm = 0U;
+
     StageMetrics m_spi{};
     StageMetrics m_dr{};
+    StageMetrics m_spoof{};
     StageMetrics m_enc{};
     StageMetrics m_e2e{};
     uint32_t ring_hwm = 0U;
@@ -163,9 +230,101 @@ extern "C" void navpod_main() {
     tim2_start_200hz();
 
     while (true) {
+        // 3a. Drain USART3 RX ring (raw GPS_RAW_INT, body-frame OPTICAL_FLOW, ATTITUDE, COMMAND_ACK)
+        uint8_t rx_byte = 0U;
+        while (g_uart_rx_ring.pop(rx_byte)) {
+            if (!rx_parser.parse_byte(rx_byte, rx_frame)) {
+                continue;
+            }
+            // Filter strictly to autopilot (sys=1, comp=1)
+            if (rx_frame.sysid != 1U || rx_frame.compid != 1U) {
+                continue;
+            }
+            const uint64_t now_us = static_cast<uint64_t>(g_isr_ticks) * 5000ULL;
+
+            if (rx_frame.msgid == mav::kMsgAttitude) {
+                mav::MsgAttitude ap_att{};
+                if (mav::decode_attitude(rx_frame, ap_att) && std::isfinite(ap_att.yaw)) {
+                    ap_yaw_rad = ap_att.yaw;
+                }
+            } else if (rx_frame.msgid == mav::kMsgCommandAck) {
+                mav::MsgCommandAck ack{};
+                if (mav::decode_command_ack(rx_frame, ack) &&
+                    ack.command == mav::kCmdSetEkfSourceSet &&
+                    ack.result == 0U && desired_src != 0U) {
+                    src_acked = true;
+                }
+            } else if (rx_frame.msgid == mav::kMsgGpsRawInt) {
+                // Consume ONLY raw GPS receiver data (never fused GLOBAL_POSITION_INT!)
+                mav::MsgGpsRawInt raw{};
+                if (mav::decode_gps_raw_int(rx_frame, raw)) {
+                    latest_gps.fix_type = raw.fix_type;
+                    latest_gps.hdop = static_cast<float>(raw.eph) * 0.01f;
+                    if (raw.fix_type >= 3U && raw.vel != 0xFFFFU && raw.cog != 0xFFFFU) {
+                        const float spd = static_cast<float>(raw.vel) * 0.01f;
+                        const float cog_rad = static_cast<float>(raw.cog) * (0.01f * 0.0174532925f);
+                        latest_gps.vx_mps = spd * std::cos(cog_rad);
+                        latest_gps.vy_mps = spd * std::sin(cog_rad);
+                        latest_gps.timestamp_us = now_us;
+                        have_gps = true;
+                        have_new_gps = true;
+                    } else if (raw.fix_type < 3U && have_gps) {
+                        have_new_gps = true;  // allow fix-loss detection once armed/locked
+                    }
+                }
+            } else if (rx_frame.msgid == mav::kMsgOpticalFlow) {
+                // Rotate sensor/body-frame optical flow into NED using autopilot yaw
+                mav::MsgOpticalFlow of{};
+                if (mav::decode_optical_flow(rx_frame, of)) {
+                    const float cy = std::cos(ap_yaw_rad);
+                    const float sy = std::sin(ap_yaw_rad);
+                    latest_flow.timestamp_us = now_us;
+                    latest_flow.vx_mps = of.flow_comp_m_x * cy - of.flow_comp_m_y * sy;
+                    latest_flow.vy_mps = of.flow_comp_m_x * sy + of.flow_comp_m_y * cy;
+                    latest_flow.range_m = of.ground_distance;
+                    latest_flow.quality = of.quality;
+                    have_flow = true;
+                    have_new_flow = true;
+                }
+            }
+
+            // Evaluate detector once per synchronized (new GPS + fresh Flow) pair
+            if (have_gps && have_flow && (have_new_gps && have_new_flow)) {
+                have_new_gps = false;
+                have_new_flow = false;
+                const uint32_t sp_c0 = dwt_cycles();
+                const EwTelemetry ew = spoof.update(latest_gps, latest_flow, now_us);
+                m_spoof.record_ns(cycles_to_ns(static_cast<uint32_t>(dwt_cycles() - sp_c0)));
+
+                if (ew.state != prev_ew) {
+                    if (ew.state == EwState::GpsDenied) {
+                        led_red(true);
+                        desired_src = 2U;
+                        src_acked = false;
+                        cmd_confirm = 0U;
+                        send_ekf_source_set(desired_src, cmd_confirm);
+                        send_statustext(2U, "NAVPOD EW: GPS SPOOF! CMD EKF3->SRC2 (FLOW)");
+                    } else if (prev_ew == EwState::GpsDenied && ew.state == EwState::Nominal) {
+                        led_red(false);
+                        desired_src = 1U;
+                        src_acked = false;
+                        cmd_confirm = 0U;
+                        send_ekf_source_set(desired_src, cmd_confirm);
+                        send_statustext(6U, "NAVPOD EW: GPS RECOVERED! CMD EKF3->SRC1");
+                    }
+                    prev_ew = ew.state;
+                }
+            }
+        }
+
+        // 3b. Drain 200 Hz ISM330DHCX IMU ring (atomic sleep check avoids WFI wake race)
         TimedImuPacket pkt{};
         if (!g_imu_ring.pop(pkt)) {
-            asm volatile("wfi");
+            asm volatile("cpsid i" ::: "memory");
+            if (g_imu_ring.empty() && g_uart_rx_ring.empty()) {
+                asm volatile("wfi" ::: "memory");
+            }
+            asm volatile("cpsie i" ::: "memory");
             continue;
         }
 
@@ -184,7 +343,7 @@ extern "C" void navpod_main() {
         }
 
         ++sample_count;
-        const uint32_t boot_ms = sample_count * 5U;
+        const uint32_t boot_ms = static_cast<uint32_t>(g_isr_ticks) * 5U;
 
         // 20 Hz MAVLink v2 ATTITUDE telemetry over USART3 ST-Link VCP
         if ((sample_count % 10U) == 0U) {
@@ -203,15 +362,21 @@ extern "C" void navpod_main() {
                 g_tx_buf, sizeof(g_tx_buf), g_mav_seq++, 1U, 191U, att_msg, &g_tx_stats);
             m_enc.record_ns(cycles_to_ns(static_cast<uint32_t>(dwt_cycles() - enc_c0)));
             if (n > 0U) {
-                usart3_write(g_tx_buf, n);
+                usart3_write_async(g_tx_buf, n);
             }
         }
 
         m_e2e.record_ns(cycles_to_ns(static_cast<uint32_t>(dwt_cycles() - e2e_c0)));
 
-        // 2 Hz HEARTBEAT + on-target Cortex-M7 DWT->CYCCNT observability telemetry
+        // 2 Hz HEARTBEAT + un-ACKed EKF_SOURCE_SET retry + Cortex-M7 DWT observability
         if ((sample_count % 100U) == 0U) {
             led_green_toggle();
+            if (!src_acked && desired_src != 0U) {
+                if (cmd_confirm < 255U) {
+                    ++cmd_confirm;
+                }
+                send_ekf_source_set(desired_src, cmd_confirm);
+            }
             send_heartbeat();
             send_named_float(boot_ms, "spi_avg_us", static_cast<float>(m_spi.mean_ns()) * 1.0e-3f);
             send_named_float(boot_ms, "spi_max_us", static_cast<float>(m_spi.max_ns) * 1.0e-3f);
@@ -219,8 +384,16 @@ extern "C" void navpod_main() {
             send_named_float(boot_ms, "dr_p99_us",  static_cast<float>(m_dr.percentile_upper_ns(99U)) * 1.0e-3f);
             send_named_float(boot_ms, "dr_wcet_us", static_cast<float>(m_dr.max_ns) * 1.0e-3f);
             send_named_float(boot_ms, "enc_max_us", static_cast<float>(m_enc.max_ns) * 1.0e-3f);
+            send_named_float(boot_ms, "e2e_max_us", static_cast<float>(m_e2e.max_ns) * 1.0e-3f);
             send_named_float(boot_ms, "ring_ovr",   static_cast<float>(g_imu_ring.overruns()));
             send_named_float(boot_ms, "ring_hwm",   static_cast<float>(ring_hwm));
+            send_named_float(boot_ms, "rx_ovr",     static_cast<float>(g_uart_rx_ring.overruns()));
+            send_named_float(boot_ms, "tx_ovr",     static_cast<float>(g_uart_tx_ring.overruns()));
+            send_named_float(boot_ms, "spi_err",    static_cast<float>(g_spi_errors));
+            send_named_float(boot_ms, "ew_nis",     spoof.last_nis());
+            send_named_float(boot_ms, "ew_state",   static_cast<float>(static_cast<uint8_t>(spoof.state())));
+            send_named_float(boot_ms, "spoof_us",   static_cast<float>(m_spoof.max_ns) * 1.0e-3f);
+            send_named_float(boot_ms, "rx_frames",  static_cast<float>(rx_parser.stats().rx_frames));
         }
     }
 }

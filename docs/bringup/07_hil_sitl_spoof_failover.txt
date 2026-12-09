@@ -1,0 +1,59 @@
+[BRIDGE] Connecting to ArduPilot SITL at tcp:127.0.0.1:5760...
+[BRIDGE] SITL connected (sys=1, comp=0)
+[BRIDGE] SITL params: SIM_FLOW_ENABLE=OK, FLOW_TYPE=OK, RNGFND1_TYPE=OK, EK3_SRC2_POSXY=OK, EK3_SRC2_VELXY=OK, EK3_SRC2_POSZ=OK, EK3_SRC2_VELZ=OK, EK3_SRC2_YAW=OK
+[BRIDGE] Opening STM32H753 on /dev/ttyACM0 @ 115200 baud...
+[BRIDGE] Running 3-phase HIL test: 0-8s Nominal | 8-18s Spoof (+6.0 m/s) | 18-28s Recovery
+
+=== [ 0.00s] PHASE -> NOMINAL (spoof_vx=+0.0 m/s) ===
+[ 0.00s] NOMINAL  | ew_state=-1 ew_nis=  0.00 spoof_us= 0.00 rx=0 rx_ovr=0 spi_avg=0.00us dr_wcet=0.00us
+[ 1.01s] NOMINAL  | ew_state=0 ew_nis=  0.00 spoof_us= 3.39 rx=18 rx_ovr=0 spi_avg=57.97us dr_wcet=38.09us
+[ 2.02s] NOMINAL  | ew_state=0 ew_nis=  0.00 spoof_us= 3.39 rx=47 rx_ovr=0 spi_avg=57.97us dr_wcet=38.09us
+[ 3.03s] NOMINAL  | ew_state=0 ew_nis=  0.00 spoof_us= 3.39 rx=75 rx_ovr=0 spi_avg=57.97us dr_wcet=38.09us
+[ 4.03s] NOMINAL  | ew_state=0 ew_nis=  0.00 spoof_us= 5.38 rx=105 rx_ovr=0 spi_avg=57.97us dr_wcet=38.09us
+[ 5.03s] NOMINAL  | ew_state=0 ew_nis=  0.00 spoof_us= 5.38 rx=135 rx_ovr=0 spi_avg=57.97us dr_wcet=38.09us
+[ 6.04s] NOMINAL  | ew_state=0 ew_nis=  0.00 spoof_us= 5.38 rx=165 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+[ 7.05s] NOMINAL  | ew_state=0 ew_nis=  0.00 spoof_us= 5.38 rx=210 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+
+=== [ 8.01s] PHASE -> SPOOF (spoof_vx=+6.0 m/s) ===
+[ 8.06s] SPOOF    | ew_state=0 ew_nis=  0.00 spoof_us= 5.38 rx=240 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+[ 8.50s] [STM32 -> SITL] COMMAND_LONG(MAV_CMD_SET_EKF_SOURCE_SET, param1=2, confirm=0)
+[ 8.50s] [STM32] NAVPOD EW: GPS SPOOF! CMD EKF3->SRC2 (FLOW)
+[ 8.51s] [STM32 -> SITL] COMMAND_LONG(MAV_CMD_SET_EKF_SOURCE_SET, param1=2, confirm=1)
+[ 8.52s] [SITL -> STM32 ACK] MAV_CMD_SET_EKF_SOURCE_SET(42007) result=0
+[ 8.53s] [SITL -> STM32 ACK] MAV_CMD_SET_EKF_SOURCE_SET(42007) result=0
+[ 8.60s] [SITL] EKF3 IMU0 fusing optical flow
+[ 8.61s] [SITL] EKF3 IMU1 fusing optical flow
+[ 9.06s] SPOOF    | ew_state=2 ew_nis=293.88 spoof_us= 5.38 rx=270 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+[10.07s] SPOOF    | ew_state=2 ew_nis=293.88 spoof_us= 5.38 rx=299 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+[10.74s] [SITL] EKF3 IMU1 origin set
+[10.93s] [SITL] EKF3 IMU0 origin set
+[11.08s] SPOOF    | ew_state=2 ew_nis=293.88 spoof_us= 5.38 rx=329 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+[12.09s] SPOOF    | ew_state=2 ew_nis=293.88 spoof_us= 5.38 rx=359 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+[13.10s] SPOOF    | ew_state=2 ew_nis=293.88 spoof_us= 5.38 rx=389 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+[14.11s] SPOOF    | ew_state=2 ew_nis=293.88 spoof_us= 5.38 rx=419 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+[15.12s] SPOOF    | ew_state=2 ew_nis=293.88 spoof_us= 5.38 rx=449 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+[16.12s] SPOOF    | ew_state=2 ew_nis=293.88 spoof_us= 5.38 rx=478 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+[17.12s] SPOOF    | ew_state=2 ew_nis=293.88 spoof_us= 5.38 rx=506 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+
+=== [18.00s] PHASE -> RECOVERY (spoof_vx=+0.0 m/s) ===
+[18.12s] RECOVERY | ew_state=2 ew_nis=293.88 spoof_us= 5.38 rx=536 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+[19.12s] RECOVERY | ew_state=2 ew_nis=  0.00 spoof_us= 5.38 rx=566 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+[20.12s] RECOVERY | ew_state=2 ew_nis=  0.00 spoof_us= 5.38 rx=596 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+[21.12s] RECOVERY | ew_state=2 ew_nis=  0.00 spoof_us= 5.38 rx=626 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+[22.12s] RECOVERY | ew_state=2 ew_nis=  0.00 spoof_us= 5.38 rx=656 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+[23.05s] [STM32 -> SITL] COMMAND_LONG(MAV_CMD_SET_EKF_SOURCE_SET, param1=1, confirm=0)
+[23.05s] [STM32] NAVPOD EW: GPS RECOVERED! CMD EKF3->SRC1
+[23.07s] [SITL -> STM32 ACK] MAV_CMD_SET_EKF_SOURCE_SET(42007) result=0
+[23.12s] RECOVERY | ew_state=2 ew_nis=  0.00 spoof_us= 5.38 rx=685 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+[24.13s] RECOVERY | ew_state=0 ew_nis=  0.00 spoof_us= 5.38 rx=714 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+[25.13s] RECOVERY | ew_state=0 ew_nis=  0.00 spoof_us= 5.38 rx=744 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+[26.13s] RECOVERY | ew_state=0 ew_nis=  0.00 spoof_us= 5.38 rx=774 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+[27.13s] RECOVERY | ew_state=0 ew_nis=  0.00 spoof_us= 5.38 rx=804 rx_ovr=0 spi_avg=57.98us dr_wcet=38.09us
+
+=== HIL SUMMARY ===
+STM32 EKF_SOURCE_SET commands forwarded : 3
+ArduPilot SITL ACCEPTED ACKs (res==0)   : 3
+ArduPilot SITL EKF status transitions   : 4
+Spoof inject -> STM32 trip latency      : 495.0 ms
+Spoof inject -> SITL EKF3 ACK latency   : 515.7 ms
+Final STM32 metrics                     : {'spi_avg_us': 57.978004455566406, 'spi_max_us': 60.31200408935547, 'dr_avg_us': 30.393001556396484, 'dr_p99_us': 38.09300231933594, 'dr_wcet_us': 38.09300231933594, 'enc_max_us': 13.078001022338867, 'ring_ovr': 0.0, 'ring_hwm': 0.0, 'e2e_max_us': 78.8280029296875, 'rx_ovr': 0.0, 'tx_ovr': 0.0, 'spi_err': 0.0, 'ew_nis': 2.403032522124704e-05, 'ew_state': 0.0, 'spoof_us': 5.375000476837158, 'rx_frames': 834.0}

@@ -97,6 +97,25 @@ static void test_gps_jamming_timeout_and_low_flow_quality() {
                                            make_flow(now, 0.0f, 0.0f, 10U), now);
         assert(out.state == EwState::Nominal);
     }
+
+    // Stale optical flow (>500 ms old) must not falsely accuse GPS
+    const FlowSample stale_flow = make_flow(1'000'000U, 0.0f, 0.0f, 220U);
+    for (uint32_t i = 0U; i < 10U; ++i) {
+        const uint64_t now = 2'000'000U + i * 10'000U;
+        const EwTelemetry out = det.update(make_gps(now, 10.0f, 0.0f), stale_flow, now);
+        assert(out.state == EwState::Nominal);
+    }
+
+    // NaN velocity must count as a bad tick (never as a good tick)
+    const float nan_v = __builtin_nanf("");
+    for (uint32_t i = 0U; i < 5U; ++i) {
+        const uint64_t now = 3'000'000U + i * 10'000U;
+        const EwTelemetry out = det.update(make_gps(now, nan_v, 0.0f),
+                                           make_flow(now, 0.0f, 0.0f, 220U), now);
+        if (i == 4U) {
+            assert(out.state == EwState::GpsDenied);
+        }
+    }
 }
 
 int main() {

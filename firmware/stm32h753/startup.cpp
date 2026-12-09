@@ -31,10 +31,19 @@ void DebugMon_Handler()   __attribute__((weak, alias("Default_Handler")));
 void PendSV_Handler()     __attribute__((weak, alias("Default_Handler")));
 void SysTick_Handler()    __attribute__((weak, alias("Default_Handler")));
 void TIM2_IRQHandler()    __attribute__((weak, alias("Default_Handler")));
+void USART3_IRQHandler()  __attribute__((weak, alias("Default_Handler")));
 
 void Reset_Handler() {
     // 1. Enable Cortex-M7 FPU (CP10 & CP11 full access) BEFORE any C++ / float code runs
     navpod::stm32h7::reg32(navpod::stm32h7::kScbCpacrAddr) |= (0xFU << 20U);
+    asm volatile("dsb" ::: "memory");
+    asm volatile("isb" ::: "memory");
+
+    // 1b. Invalidate and enable Cortex-M7 16 KB L1 I-Cache (data/stack already in 0-WS DTCMRAM)
+    navpod::stm32h7::reg32(navpod::stm32h7::kScbIcialluAddr) = 0U;
+    asm volatile("dsb" ::: "memory");
+    asm volatile("isb" ::: "memory");
+    navpod::stm32h7::reg32(navpod::stm32h7::kScbCcrAddr) |= (1U << 17U);  // SCB_CCR.IC = 1
     asm volatile("dsb" ::: "memory");
     asm volatile("isb" ::: "memory");
 
@@ -63,11 +72,11 @@ void Reset_Handler() {
     }
 }
 
-// Vector table: 16 Cortex-M7 core exceptions + IRQs 0..28 (TIM2 is IRQ 28 -> slot 44)
+// Vector table: 16 Cortex-M7 core exceptions + IRQs 0..39 (TIM2=28, USART3=39)
 using IsrFn = void (*)();
 
 __attribute__((section(".isr_vector"), used))
-const IsrFn kVectorTable[16U + 29U] = {
+const IsrFn kVectorTable[16U + 40U] = {
     reinterpret_cast<IsrFn>(&_estack),  //  0: Initial SP (top of 128 KB DTCMRAM)
     Reset_Handler,                      //  1: Reset
     NMI_Handler,                        //  2: NMI
@@ -81,7 +90,7 @@ const IsrFn kVectorTable[16U + 29U] = {
     nullptr,                            // 13: Reserved
     PendSV_Handler,                     // 14: PendSV
     SysTick_Handler,                    // 15: SysTick
-    // External IRQs 0..27 (unused -> Default_Handler)
+    // External IRQs 0..39
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,  //  0.. 3
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,  //  4.. 7
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,  //  8..11
@@ -89,7 +98,9 @@ const IsrFn kVectorTable[16U + 29U] = {
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,  // 16..19
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,  // 20..23
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,  // 24..27
-    TIM2_IRQHandler,                                                     // 28: TIM2
+    TIM2_IRQHandler, Default_Handler, Default_Handler, Default_Handler,  // 28..31
+    Default_Handler, Default_Handler, Default_Handler, Default_Handler,  // 32..35
+    Default_Handler, Default_Handler, Default_Handler, USART3_IRQHandler, // 36..39
 };
 
 }  // extern "C"

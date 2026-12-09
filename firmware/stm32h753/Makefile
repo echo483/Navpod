@@ -7,7 +7,7 @@ BUILD   := build
 TARGET  := $(BUILD)/navpod_h753
 
 CPUFLAGS := -mcpu=cortex-m7 -mthumb -mfpu=fpv5-d16 -mfloat-abi=hard
-CXXFLAGS := $(CPUFLAGS) -std=c++23 -O2 -g3 \
+CXXFLAGS := $(CPUFLAGS) -std=c++23 -O2 -g3 -fno-math-errno \
             -Wall -Wextra -Wpedantic -Werror -Wconversion -Wsign-conversion -Wshadow \
             -fno-exceptions -fno-rtti -fno-threadsafe-statics \
             -ffunction-sections -fdata-sections \
@@ -39,6 +39,7 @@ size: $(TARGET).elf
 
 flash: $(TARGET).elf
 	openocd -f board/st_nucleo_h743zi.cfg \
+	  -c "reset_config srst_only connect_assert_srst" \
 	  -c "program $(TARGET).elf verify reset exit"
 
 clean:
