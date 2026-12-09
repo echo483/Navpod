@@ -1,0 +1,17 @@
+Open On-Chip Debugger 0.12.0
+Licensed under GNU GPL v2
+For bug reports, read
+	http://openocd.org/doc/doxygen/bugs.html
+Info : The selected transport took over low-level target control. The results might differ compared to plain JTAG/SWD
+srst_only separate srst_nogate srst_open_drain connect_deassert_srst
+
+Info : clock speed 1800 kHz
+Info : STLINK V3J5M2 (API v3) VID:PID 0483:374E
+Info : Target voltage: 3.289421
+Info : [stm32h7x.cpu0] Cortex-M7 r1p1 processor detected
+Info : [stm32h7x.cpu0] target has 8 breakpoints, 4 watchpoints
+Info : starting gdb server for stm32h7x.cpu0 on 3333
+Info : Listening on port 3333 for gdb connections
+Warn : target was in unknown state when halt was requested
+[stm32h7x.cpu0] halted due to debug-request, current mode: Thread 
+xPSR: 0xa1000000 pc: 0x080028be msp: 0x2001fec0

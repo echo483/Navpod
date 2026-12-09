@@ -1,0 +1,26 @@
+Remote debugging using :3333
+0x08002a24 in navpod::board::Spi1Device::transfer (this=<optimized out>, tx=0x2001ff1c "\217", rx=0x2001ff38 "", len=2) at board_h753.hpp:207
+207	        return (rx_i == len && guard > 0U) ? hal::BusStatus::Ok : hal::BusStatus::Timeout;
+#0  0x08002a24 in navpod::board::Spi1Device::transfer (this=<optimized out>, tx=0x2001ff1c "\217", rx=0x2001ff38 "", len=2) at board_h753.hpp:207
+#1  navpod::drivers::Ism330dhcx<navpod::board::Spi1Device>::read_reg (this=<optimized out>, reg=15 '\017', val=<synthetic pointer>: 0 '\000') at ../../drivers/ism330dhcx.hpp:73
+#2  navpod::drivers::Ism330dhcx<navpod::board::Spi1Device>::probe (this=<optimized out>, out_id=<synthetic pointer>) at ../../drivers/ism330dhcx.hpp:87
+#3  navpod::drivers::Ism330dhcx<navpod::board::Spi1Device>::init (this=0x200001bc <(anonymous namespace)::g_imu>, out_id=<synthetic pointer>) at ../../drivers/ism330dhcx.hpp:100
+#4  navpod_main () at main.cpp:115
+#5  0x080021d4 in Reset_Handler () at startup.cpp:60
+Invalid register `r2r3'
+r2             0x1                 1
+r3             0x74d75a2b          1960270379
+r2             0x1                 1
+r3             0x74d75a2b          1960270379
+r2             0x1                 1
+r3             0x74d75a2b          1960270379
+r6             0x40013000          1073819648
+0x40013000:	0x00001000	0x00000002	0x40000007	0x87000000
+0x40013010:	0x00000000	0x00000202
+0x58024400:	0x0004c025
+0x5802444c:	0x00000000	0x00004000
+0x580244f0:	0x00001000
+0xe000ed28:	0x00000000	0x00000000
+0xe0001000:	0x40000001	0x33b4cb80
+Detaching from program: /home/ops/navpod/firmware/stm32h753/build/navpod_h753.elf, Remote target
+[Inferior 1 (Remote target) detached]

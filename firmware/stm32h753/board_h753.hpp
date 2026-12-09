@@ -154,14 +154,17 @@ public:
         cs_high();
 
         auto* s = stm32h7::spi1();
-        s->CR1 = 0U;  // SPE=0 before configuring CFG1/CFG2
+        // Set SSI=1 while SPE=0 BEFORE setting CFG2.MASTER|SSM so hardware never sees
+        // internal NSS=0 in master mode (which latches SR.MODF and clears MASTER+SPE).
+        s->CR1 = (1U << 12U);  // SPE=0, SSI=1
         // CFG1: MBR=4 (/32 -> 64 MHz / 32 = 2.0 MHz SCK), FTHLV=0 (1-byte), DSIZE=7 (8-bit)
         s->CFG1 = (4U << 28U) | (0U << 5U) | (7U << 0U);
         // CFG2: AFCNTR=1 (keep SCK/MOSI driven when idle), SSM=1, CPOL=1, CPHA=1 (Mode 3), MASTER=1
         s->CFG2 = (1U << 31U) | (1U << 26U) | (1U << 25U) | (1U << 24U) | (1U << 22U);
-        // Keep internal SSI=1 so hardware NSS never triggers Master Mode Fault
-        s->CR1 = (1U << 12U);
+        s->IFCR = 0xFFFFFFFFU;  // clear any latched status/fault flags (incl. MODFC)
     }
+
+    [[nodiscard]] uint32_t last_sr() const noexcept { return last_sr_; }
 
     [[nodiscard]] hal::BusStatus transfer(const uint8_t* tx,
                                           uint8_t* rx,
@@ -173,17 +176,21 @@ public:
         auto* txdr8 = reinterpret_cast<volatile uint8_t*>(&s->TXDR);
         auto* rxdr8 = reinterpret_cast<volatile uint8_t*>(&s->RXDR);
 
+        // Deterministic 1.0 ms cycle budget @ 64 MHz (2 MHz SPI transfers 16 B in ~64 us)
+        constexpr uint32_t kTimeoutCycles = 64'000U;
+        const uint32_t t0 = dwt_cycles();
+
         cs_low();
         s->CR2 = static_cast<uint32_t>(len);  // hardware TSIZE
-        s->IFCR = (1U << 3U) | (1U << 4U);  // clear EOTC | TXTFC
-        s->CR1 = (1U << 12U) | (1U << 0U);  // SSI | SPE
-        s->CR1 |= (1U << 9U);                // CSTART
+        s->IFCR = 0xFFFFFFFFU;                // clear EOTC | TXTFC | MODFC | OVRC
+        s->CR1 = (1U << 12U) | (1U << 0U);    // SSI | SPE
+        s->CR1 |= (1U << 9U);                 // CSTART
 
         std::size_t tx_i = 0U;
         std::size_t rx_i = 0U;
-        uint32_t guard = 200'000U;
+        bool timed_out = false;
 
-        while (rx_i < len && guard-- > 0U) {
+        while (rx_i < len) {
             const uint32_t sr = s->SR;
             if (tx_i < len && (sr & (1U << 1U)) != 0U) {  // TXP
                 *txdr8 = (tx != nullptr) ? tx[tx_i] : 0x00U;
@@ -195,19 +202,31 @@ public:
                     rx[rx_i] = b;
                 }
                 ++rx_i;
+            } else if ((dwt_cycles() - t0) >= kTimeoutCycles) {
+                timed_out = true;
+                break;
             }
         }
 
-        while ((s->SR & (1U << 3U)) == 0U && guard-- > 0U) {  // wait EOT
+        if (!timed_out) {
+            while ((s->SR & (1U << 3U)) == 0U) {  // wait EOT
+                if ((dwt_cycles() - t0) >= kTimeoutCycles) {
+                    timed_out = true;
+                    break;
+                }
+            }
         }
+
+        last_sr_ = s->SR;
         s->IFCR = (1U << 3U) | (1U << 4U);
         s->CR1 = (1U << 12U);  // SPE=0, keep SSI=1
         cs_high();
 
-        return (rx_i == len && guard > 0U) ? hal::BusStatus::Ok : hal::BusStatus::Timeout;
+        return (rx_i == len && !timed_out) ? hal::BusStatus::Ok : hal::BusStatus::Timeout;
     }
 
 private:
+    uint32_t last_sr_{0U};
     static void cs_low() noexcept  { gpio_write(stm32h7::gpiod(), 14U, false); }
     static void cs_high() noexcept { gpio_write(stm32h7::gpiod(), 14U, true); }
 };

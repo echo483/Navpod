@@ -112,12 +112,22 @@ extern "C" void navpod_main() {
 
     // 1. Probe & configure ISM330DHCX over SPI1 (retry every 500 ms until sensor responds 0x6B)
     uint8_t who_am_i = 0U;
-    while (g_imu.init(&who_am_i) != hal::BusStatus::Ok) {
+    for (;;) {
+        const hal::BusStatus st = g_imu.init(&who_am_i);
+        if (st == hal::BusStatus::Ok) {
+            break;
+        }
         led_red(true);
         led_yellow_toggle();
-        char msg[] = "NAVPOD SPI1 WAIT: WHO_AM_I=0x00 (need 0x6B)";
-        msg[29] = hex_digit(static_cast<uint8_t>((who_am_i >> 4U) & 0x0FU));
-        msg[30] = hex_digit(static_cast<uint8_t>(who_am_i & 0x0FU));
+        const uint32_t sr = g_spi1.last_sr();
+        char msg[] = "NAVPOD SPI1 WAIT: ID=0x00 ST=0 SR=0000 (need 6B)";
+        msg[23] = hex_digit(static_cast<uint8_t>((who_am_i >> 4U) & 0x0FU));
+        msg[24] = hex_digit(static_cast<uint8_t>(who_am_i & 0x0FU));
+        msg[29] = hex_digit(static_cast<uint8_t>(st) & 0x0FU);
+        msg[34] = hex_digit(static_cast<uint8_t>((sr >> 12U) & 0x0FU));
+        msg[35] = hex_digit(static_cast<uint8_t>((sr >> 8U) & 0x0FU));
+        msg[36] = hex_digit(static_cast<uint8_t>((sr >> 4U) & 0x0FU));
+        msg[37] = hex_digit(static_cast<uint8_t>(sr & 0x0FU));
         send_heartbeat();
         send_statustext(4U, msg);
         delay_ms(500U);
