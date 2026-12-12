@@ -247,8 +247,143 @@ public:
         return (rx_i == len && !timed_out) ? hal::BusStatus::Ok : hal::BusStatus::Timeout;
     }
 
+    // ========================================================================
+    // Non-blocking SPI1 DMA Engine (DMA1 Stream0=RX / Stream1=TX + DMAMUX1)
+    //   Buffers MUST reside in RAM_D2 (0x30000000, MPU Non-Cacheable) because
+    //   DMA1 cannot access CPU-private DTCMRAM (0x20000000).
+    // ========================================================================
+    void init_dma() noexcept {
+        auto* r = stm32h7::rcc();
+        r->AHB1ENR |= (1U << 0U);   // DMA1EN
+        r->AHB2ENR |= (1U << 29U);  // SRAM1EN (keeps D2 SRAM1 alive across WFI)
+        (void)r->AHB2ENR;
+
+        // Disable streams before configuring DMAMUX1
+        auto* rx_s = stm32h7::dma1_stream0();
+        auto* tx_s = stm32h7::dma1_stream1();
+        rx_s->CR = 0U;
+        tx_s->CR = 0U;
+        while (((rx_s->CR | tx_s->CR) & 1U) != 0U) {
+        }
+        stm32h7::dma1()->LIFCR = (0x3DU << 0U) | (0x3DU << 6U);
+
+        // Route DMAMUX1 Ch0 -> SPI1_RX (req 37), Ch1 -> SPI1_TX (req 38)
+        stm32h7::dmamux1_ch(0U)->CCR = stm32h7::kDmamux1Spi1Rx;
+        stm32h7::dmamux1_ch(1U)->CCR = stm32h7::kDmamux1Spi1Tx;
+
+        // Enable DMA1_Stream0 IRQ (IRQ 11) at NVIC priority 2 (same as TIM2 -> mutually exclusive!)
+        nvic_set_priority(stm32h7::kDma1Stream0Irqn, 2U);
+        stm32h7::reg32(stm32h7::kNvicIser0Addr) = (1U << stm32h7::kDma1Stream0Irqn);
+        asm volatile("dsb" ::: "memory");
+    }
+
+    [[nodiscard]] bool dma_busy() const noexcept { return dma_busy_; }
+    [[nodiscard]] uint32_t dma_start_cycles() const noexcept { return dma_start_cycles_; }
+
+    // Kicks an asynchronous full-duplex SPI1 DMA transfer and returns in ~2-3 us.
+    // Completion fires DMA1_Stream0_IRQHandler -> call finish_dma_transfer().
+    [[nodiscard]] bool start_dma_transfer(const uint8_t* tx_d2,
+                                          uint8_t* rx_d2,
+                                          std::size_t len) noexcept {
+        if (dma_busy_ || len == 0U || len > 0xFFFFU || tx_d2 == nullptr || rx_d2 == nullptr) {
+            return false;
+        }
+        auto* s = stm32h7::spi1();
+        auto* d = stm32h7::dma1();
+        auto* rx_s = stm32h7::dma1_stream0();
+        auto* tx_s = stm32h7::dma1_stream1();
+
+        d->LIFCR = (0x3DU << 0U) | (0x3DU << 6U);  // clear Stream 0 & Stream 1 flags
+
+        // Configure SPI1 while SPE=0: 2.0 MHz (MBR=/32), TXDMAEN(15) | RXDMAEN(14), 8-bit
+        s->CR1 = (1U << 12U);  // SPE=0, SSI=1
+        s->CFG1 = (4U << 28U) | (1U << 15U) | (1U << 14U) | (0U << 5U) | (7U << 0U);
+        s->CR2 = static_cast<uint32_t>(len);
+        s->IFCR = 0xFFFFFFFFU;
+
+        // Stream 0: SPI1_RX (Peripheral -> Memory, High priority, MINC, TCIE | TEIE | DMEIE)
+        rx_s->PAR  = static_cast<uint32_t>(reinterpret_cast<std::uintptr_t>(&s->RXDR));
+        rx_s->M0AR = static_cast<uint32_t>(reinterpret_cast<std::uintptr_t>(rx_d2));
+        rx_s->NDTR = static_cast<uint32_t>(len);
+        rx_s->FCR  = 0U;  // Direct mode
+        rx_s->CR   = (2U << 16U) | (1U << 10U) | (0U << 6U) | (1U << 4U) | (1U << 2U) | (1U << 1U);
+
+        // Stream 1: SPI1_TX (Memory -> Peripheral, Medium priority, MINC)
+        tx_s->PAR  = static_cast<uint32_t>(reinterpret_cast<std::uintptr_t>(&s->TXDR));
+        tx_s->M0AR = static_cast<uint32_t>(reinterpret_cast<std::uintptr_t>(tx_d2));
+        tx_s->NDTR = static_cast<uint32_t>(len);
+        tx_s->FCR  = 0U;  // Direct mode
+        tx_s->CR   = (1U << 16U) | (1U << 10U) | (1U << 6U);
+
+        dma_busy_ = true;
+        dma_start_cycles_ = dwt_cycles();
+        cs_low();
+        asm volatile("dsb" ::: "memory");
+
+        // RM0433 §50.4.8 order: enable RX DMA -> TX DMA -> SPI SPE -> CSTART
+        rx_s->CR |= 1U;
+        tx_s->CR |= 1U;
+        s->CR1 = (1U << 12U) | (1U << 0U);  // SSI | SPE
+        s->CR1 |= (1U << 9U);               // CSTART
+        return true;
+    }
+
+    // Called from DMA1_Stream0_IRQHandler: clears flags, waits bounded EOT, raises CS.
+    [[nodiscard]] bool finish_dma_transfer(uint32_t& bus_cycles_out) noexcept {
+        auto* s = stm32h7::spi1();
+        auto* d = stm32h7::dma1();
+        auto* rx_s = stm32h7::dma1_stream0();
+        auto* tx_s = stm32h7::dma1_stream1();
+
+        const uint32_t lisr = d->LISR;
+        d->LIFCR = (0x3DU << 0U) | (0x3DU << 6U);
+
+        rx_s->CR &= ~1U;
+        tx_s->CR &= ~1U;
+
+        // Wait boundedly (max 10 us = 640 cycles) for SPI1 EOT before raising CS
+        const uint32_t w0 = dwt_cycles();
+        while ((s->SR & (1U << 3U)) == 0U &&
+               static_cast<uint32_t>(dwt_cycles() - w0) < 640U) {
+        }
+        last_sr_ = s->SR;
+        s->IFCR = (1U << 3U) | (1U << 4U);  // EOTC | TXTFC
+        s->CR1 = (1U << 12U);               // SPE=0, keep SSI=1
+        cs_high();
+
+        bus_cycles_out = static_cast<uint32_t>(dwt_cycles() - dma_start_cycles_);
+        dma_busy_ = false;
+
+        const bool tc_ok = (lisr & (1U << 5U)) != 0U;          // TCIF0
+        const bool err = (lisr & ((1U << 3U) | (1U << 2U))) != 0U;  // TEIF0 | DMEIF0
+        return tc_ok && !err;
+    }
+
+    // Self-healing abort if a previous DMA transfer stalled (e.g. disconnected wire).
+    void abort_dma() noexcept {
+        auto* s = stm32h7::spi1();
+        auto* d = stm32h7::dma1();
+        auto* rx_s = stm32h7::dma1_stream0();
+        auto* tx_s = stm32h7::dma1_stream1();
+
+        rx_s->CR &= ~1U;
+        tx_s->CR &= ~1U;
+        const uint32_t w0 = dwt_cycles();
+        while (((rx_s->CR | tx_s->CR) & 1U) != 0U &&
+               static_cast<uint32_t>(dwt_cycles() - w0) < 640U) {
+        }
+        d->LIFCR = (0x3DU << 0U) | (0x3DU << 6U);
+        last_sr_ = s->SR;
+        s->IFCR = 0xFFFFFFFFU;
+        s->CR1 = (1U << 12U);  // SPE=0, SSI=1
+        cs_high();
+        dma_busy_ = false;
+    }
+
 private:
     uint32_t last_sr_{0U};
+    volatile bool dma_busy_{false};
+    uint32_t dma_start_cycles_{0U};
     static void cs_low() noexcept  { gpio_write(stm32h7::gpiod(), 14U, false); }
     static void cs_high() noexcept { gpio_write(stm32h7::gpiod(), 14U, true); }
 };

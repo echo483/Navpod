@@ -36,6 +36,8 @@ public:
 
     static constexpr uint8_t kWhoAmIValue  = 0x6BU;
     static constexpr uint8_t kSpiReadBit   = 0x80U;
+    static constexpr std::size_t kBurstBytes = 13U;
+    static constexpr uint8_t kBurstCmd     = static_cast<uint8_t>(kRegOutxLG | kSpiReadBit);
 
     // Flight-grade operating configuration:
     //   CTRL9_XL = 0x02 : DEVICE_CONF = 1
@@ -120,18 +122,9 @@ public:
         return hal::BusStatus::Ok;
     }
 
-    // Single 13-byte SPI burst read (cmd + 6x int16 LE: gx, gy, gz, ax, ay, az).
-    // Applies FRD axis alignment and stationary gyro bias subtraction.
-    [[nodiscard]] hal::BusStatus read_sample(uint64_t t_us, ImuSample& out) noexcept {
-        std::array<uint8_t, 13> tx{};
-        std::array<uint8_t, 13> rx{};
-        tx[0] = static_cast<uint8_t>(kRegOutxLG | kSpiReadBit);
-
-        const hal::BusStatus st = spi_.transfer(tx.data(), rx.data(), tx.size());
-        if (st != hal::BusStatus::Ok) {
-            return st;
-        }
-
+    // Unpacks a 13-byte SPI burst buffer (rx[0] = dummy address byte, rx[1..12] = G/XL LE16)
+    // into an FRD-aligned, gyro-bias-corrected ImuSample. Shared by polling and DMA paths.
+    void decode_burst(const uint8_t* rx, uint64_t t_us, ImuSample& out) const noexcept {
         const int16_t raw_gx = unpack_i16_le(rx[1], rx[2]);
         const int16_t raw_gy = unpack_i16_le(rx[3], rx[4]);
         const int16_t raw_gz = unpack_i16_le(rx[5], rx[6]);
@@ -157,6 +150,20 @@ public:
             gy_frd - bias_.gy,
             gz_frd - bias_.gz,
         };
+    }
+
+    // Single 13-byte SPI burst read (cmd + 6x int16 LE: gx, gy, gz, ax, ay, az).
+    // Applies FRD axis alignment and stationary gyro bias subtraction.
+    [[nodiscard]] hal::BusStatus read_sample(uint64_t t_us, ImuSample& out) noexcept {
+        std::array<uint8_t, kBurstBytes> tx{};
+        std::array<uint8_t, kBurstBytes> rx{};
+        tx[0] = kBurstCmd;
+
+        const hal::BusStatus st = spi_.transfer(tx.data(), rx.data(), tx.size());
+        if (st != hal::BusStatus::Ok) {
+            return st;
+        }
+        decode_burst(rx.data(), t_us, out);
         return hal::BusStatus::Ok;
     }
 

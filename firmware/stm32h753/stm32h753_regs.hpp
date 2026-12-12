@@ -8,11 +8,17 @@
 namespace navpod::stm32h7 {
 
 // ============================================================================
-// ARM Cortex-M7 Core Peripherals (SCB, NVIC, CoreDebug, DWT)
+// ARM Cortex-M7 Core Peripherals (SCB, MPU, NVIC, CoreDebug, DWT)
 // ============================================================================
 inline constexpr uint32_t kScbCcrAddr        = 0xE000ED14U;
+inline constexpr uint32_t kScbCcsidrAddr     = 0xE000ED80U;
+inline constexpr uint32_t kScbCsselrAddr     = 0xE000ED84U;
 inline constexpr uint32_t kScbCpacrAddr      = 0xE000ED88U;
+inline constexpr uint32_t kMpuBaseAddr       = 0xE000ED90U;
 inline constexpr uint32_t kScbIcialluAddr    = 0xE000EF50U;
+inline constexpr uint32_t kScbDcimvacAddr    = 0xE000EF5CU;
+inline constexpr uint32_t kScbDciswAddr      = 0xE000EF60U;
+inline constexpr uint32_t kScbDccmvacAddr    = 0xE000EF68U;
 inline constexpr uint32_t kNvicIser0Addr     = 0xE000E100U;
 inline constexpr uint32_t kNvicIser1Addr     = 0xE000E104U;
 inline constexpr uint32_t kNvicIprBaseAddr   = 0xE000E400U;
@@ -21,6 +27,15 @@ inline constexpr uint32_t kDwtCtrlAddr       = 0xE0001000U;
 inline constexpr uint32_t kDwtCyccntAddr     = 0xE0001004U;
 inline constexpr uint32_t kDwtLarAddr        = 0xE0001FB0U;  // Cortex-M7 CoreSight unlock
 inline constexpr uint32_t kDwtLarUnlockKey   = 0xC5ACCE55U;
+
+struct MpuRegs {
+    volatile uint32_t TYPE;  // 0x00
+    volatile uint32_t CTRL;  // 0x04
+    volatile uint32_t RNR;   // 0x08
+    volatile uint32_t RBAR;  // 0x0C
+    volatile uint32_t RASR;  // 0x10
+};
+static_assert(offsetof(MpuRegs, RASR) == 0x10U);
 
 inline volatile uint32_t& reg32(uint32_t addr) noexcept {
     return *reinterpret_cast<volatile uint32_t*>(addr);
@@ -31,11 +46,16 @@ inline volatile uint32_t& reg32(uint32_t addr) noexcept {
 // ============================================================================
 inline constexpr uint32_t kD2Apb1Base = 0x40000000U;
 inline constexpr uint32_t kD2Apb2Base = 0x40010000U;
+inline constexpr uint32_t kD2Ahb1Base = 0x40020000U;
 inline constexpr uint32_t kD3Ahb1Base = 0x58020000U;
 
-inline constexpr uint32_t kTim2Base   = kD2Apb1Base + 0x0000U;
-inline constexpr uint32_t kUsart3Base = kD2Apb1Base + 0x4800U;
-inline constexpr uint32_t kSpi1Base   = kD2Apb2Base + 0x3000U;
+inline constexpr uint32_t kTim2Base        = kD2Apb1Base + 0x0000U;
+inline constexpr uint32_t kUsart3Base      = kD2Apb1Base + 0x4800U;
+inline constexpr uint32_t kSpi1Base        = kD2Apb2Base + 0x3000U;
+inline constexpr uint32_t kDma1Base        = kD2Ahb1Base + 0x0000U;
+inline constexpr uint32_t kDma1Stream0Base = kDma1Base   + 0x0010U;
+inline constexpr uint32_t kDma1Stream1Base = kDma1Base   + 0x0028U;
+inline constexpr uint32_t kDmamux1Base     = kD2Ahb1Base + 0x0800U;
 
 inline constexpr uint32_t kGpioABase  = kD3Ahb1Base + 0x0000U;
 inline constexpr uint32_t kGpioBBase  = kD3Ahb1Base + 0x0400U;
@@ -43,8 +63,13 @@ inline constexpr uint32_t kGpioDBase  = kD3Ahb1Base + 0x0C00U;
 inline constexpr uint32_t kGpioEBase  = kD3Ahb1Base + 0x1000U;
 inline constexpr uint32_t kRccBase    = kD3Ahb1Base + 0x4400U;
 
-inline constexpr uint32_t kTim2Irqn   = 28U;
-inline constexpr uint32_t kUsart3Irqn = 39U;
+inline constexpr uint32_t kDma1Stream0Irqn = 11U;
+inline constexpr uint32_t kTim2Irqn        = 28U;
+inline constexpr uint32_t kUsart3Irqn      = 39U;
+
+// RM0433 Table 118 (DMAMUX1 request mapping)
+inline constexpr uint32_t kDmamux1Spi1Rx   = 37U;
+inline constexpr uint32_t kDmamux1Spi1Tx   = 38U;
 
 // ============================================================================
 // Register Maps (verified against stm32h753xx.h via static_assert on offsets)
@@ -73,7 +98,10 @@ struct RccRegs {
     volatile uint32_t D2CCIP1R;      // 0x50
     volatile uint32_t D2CCIP2R;      // 0x54
     volatile uint32_t D3CCIPR;       // 0x58
-    uint32_t reserved4[33];          // 0x5C..0xDC
+    uint32_t reserved4[30];          // 0x5C..0xD0
+    volatile uint32_t AHB3ENR;       // 0xD4
+    volatile uint32_t AHB1ENR;       // 0xD8
+    volatile uint32_t AHB2ENR;       // 0xDC
     volatile uint32_t AHB4ENR;       // 0xE0
     volatile uint32_t APB3ENR;       // 0xE4
     volatile uint32_t APB1LENR;      // 0xE8
@@ -82,6 +110,8 @@ struct RccRegs {
     volatile uint32_t APB4ENR;       // 0xF4
 };
 static_assert(offsetof(RccRegs, D2CCIP1R) == 0x50U);
+static_assert(offsetof(RccRegs, AHB1ENR)  == 0xD8U);
+static_assert(offsetof(RccRegs, AHB2ENR)  == 0xDCU);
 static_assert(offsetof(RccRegs, AHB4ENR)  == 0xE0U);
 static_assert(offsetof(RccRegs, APB1LENR) == 0xE8U);
 static_assert(offsetof(RccRegs, APB2ENR)  == 0xF0U);
@@ -147,13 +177,42 @@ struct TimRegs {
 };
 static_assert(offsetof(TimRegs, ARR) == 0x2CU);
 
-inline RccRegs*   rcc()    noexcept { return reinterpret_cast<RccRegs*>(kRccBase); }
-inline GpioRegs*  gpioa()  noexcept { return reinterpret_cast<GpioRegs*>(kGpioABase); }
-inline GpioRegs*  gpiob()  noexcept { return reinterpret_cast<GpioRegs*>(kGpioBBase); }
-inline GpioRegs*  gpiod()  noexcept { return reinterpret_cast<GpioRegs*>(kGpioDBase); }
-inline GpioRegs*  gpioe()  noexcept { return reinterpret_cast<GpioRegs*>(kGpioEBase); }
-inline SpiRegs*   spi1()   noexcept { return reinterpret_cast<SpiRegs*>(kSpi1Base); }
-inline UsartRegs* usart3() noexcept { return reinterpret_cast<UsartRegs*>(kUsart3Base); }
-inline TimRegs*   tim2()   noexcept { return reinterpret_cast<TimRegs*>(kTim2Base); }
+struct DmaRegs {
+    volatile uint32_t LISR;   // 0x00
+    volatile uint32_t HISR;   // 0x04
+    volatile uint32_t LIFCR;  // 0x08
+    volatile uint32_t HIFCR;  // 0x0C
+};
+static_assert(offsetof(DmaRegs, HIFCR) == 0x0CU);
+
+struct DmaStreamRegs {
+    volatile uint32_t CR;    // 0x00
+    volatile uint32_t NDTR;  // 0x04
+    volatile uint32_t PAR;   // 0x08
+    volatile uint32_t M0AR;  // 0x0C
+    volatile uint32_t M1AR;  // 0x10
+    volatile uint32_t FCR;   // 0x14
+};
+static_assert(offsetof(DmaStreamRegs, FCR) == 0x14U);
+
+struct DmamuxChannelRegs {
+    volatile uint32_t CCR;   // 0x00
+};
+
+inline MpuRegs*           mpu()          noexcept { return reinterpret_cast<MpuRegs*>(kMpuBaseAddr); }
+inline RccRegs*           rcc()          noexcept { return reinterpret_cast<RccRegs*>(kRccBase); }
+inline GpioRegs*          gpioa()        noexcept { return reinterpret_cast<GpioRegs*>(kGpioABase); }
+inline GpioRegs*          gpiob()        noexcept { return reinterpret_cast<GpioRegs*>(kGpioBBase); }
+inline GpioRegs*          gpiod()        noexcept { return reinterpret_cast<GpioRegs*>(kGpioDBase); }
+inline GpioRegs*          gpioe()        noexcept { return reinterpret_cast<GpioRegs*>(kGpioEBase); }
+inline SpiRegs*           spi1()         noexcept { return reinterpret_cast<SpiRegs*>(kSpi1Base); }
+inline UsartRegs*         usart3()       noexcept { return reinterpret_cast<UsartRegs*>(kUsart3Base); }
+inline TimRegs*           tim2()         noexcept { return reinterpret_cast<TimRegs*>(kTim2Base); }
+inline DmaRegs*           dma1()         noexcept { return reinterpret_cast<DmaRegs*>(kDma1Base); }
+inline DmaStreamRegs*     dma1_stream0() noexcept { return reinterpret_cast<DmaStreamRegs*>(kDma1Stream0Base); }
+inline DmaStreamRegs*     dma1_stream1() noexcept { return reinterpret_cast<DmaStreamRegs*>(kDma1Stream1Base); }
+inline DmamuxChannelRegs* dmamux1_ch(uint32_t ch) noexcept {
+    return reinterpret_cast<DmamuxChannelRegs*>(kDmamux1Base + ch * 4U);
+}
 
 }  // namespace navpod::stm32h7

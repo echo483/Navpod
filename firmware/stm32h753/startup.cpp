@@ -10,6 +10,8 @@ extern uint32_t _sdata;
 extern uint32_t _edata;
 extern uint32_t _sbss;
 extern uint32_t _ebss;
+extern uint32_t _sdma;
+extern uint32_t _edma;
 extern void (*__init_array_start[])();
 extern void (*__init_array_end[])();
 
@@ -29,9 +31,10 @@ void UsageFault_Handler() __attribute__((weak, alias("Default_Handler")));
 void SVC_Handler()        __attribute__((weak, alias("Default_Handler")));
 void DebugMon_Handler()   __attribute__((weak, alias("Default_Handler")));
 void PendSV_Handler()     __attribute__((weak, alias("Default_Handler")));
-void SysTick_Handler()    __attribute__((weak, alias("Default_Handler")));
-void TIM2_IRQHandler()    __attribute__((weak, alias("Default_Handler")));
-void USART3_IRQHandler()  __attribute__((weak, alias("Default_Handler")));
+void SysTick_Handler()       __attribute__((weak, alias("Default_Handler")));
+void DMA1_Stream0_IRQHandler() __attribute__((weak, alias("Default_Handler")));
+void TIM2_IRQHandler()       __attribute__((weak, alias("Default_Handler")));
+void USART3_IRQHandler()     __attribute__((weak, alias("Default_Handler")));
 
 void Reset_Handler() {
     // 1. Enable Cortex-M7 FPU (CP10 & CP11 full access) BEFORE any C++ / float code runs
@@ -39,13 +42,53 @@ void Reset_Handler() {
     asm volatile("dsb" ::: "memory");
     asm volatile("isb" ::: "memory");
 
-    // 1b. Invalidate and enable Cortex-M7 16 KB L1 I-Cache (data/stack already in 0-WS DTCMRAM)
+    // 1b. Configure Cortex-M7 MPU BEFORE enabling L1 D-Cache:
+    //     Region 0 = RAM_D2 (0x30000000, 128 KB): Normal Non-Cacheable (TEX=001, C=0, B=0),
+    //     Full RW (AP=011), Execute Never (XN=1). Guarantees hardware cache coherency for
+    //     all DMA1/DMA2 buffers in .dma_buffer without per-transfer cache maintenance stalls.
+    {
+        auto* m = navpod::stm32h7::mpu();
+        asm volatile("dmb" ::: "memory");
+        m->CTRL = 0U;
+        m->RNR  = 0U;
+        m->RBAR = 0x30000000U;
+        m->RASR = (1U << 28U)   // XN=1 (Execute Never)
+                | (3U << 24U)   // AP=011 (Full RW)
+                | (1U << 19U)   // TEX=001, C=0, B=0 -> Normal, Non-Cacheable
+                | (16U << 1U)   // SIZE=16 -> 2^(16+1) = 128 KB (SRAM1)
+                | (1U << 0U);   // ENABLE=1
+        m->CTRL = (1U << 2U) | (1U << 0U);  // PRIVDEFENA | ENABLE
+        asm volatile("dsb" ::: "memory");
+        asm volatile("isb" ::: "memory");
+    }
+
+    // 1c. Invalidate and enable Cortex-M7 16 KB L1 I-Cache
     navpod::stm32h7::reg32(navpod::stm32h7::kScbIcialluAddr) = 0U;
     asm volatile("dsb" ::: "memory");
     asm volatile("isb" ::: "memory");
     navpod::stm32h7::reg32(navpod::stm32h7::kScbCcrAddr) |= (1U << 17U);  // SCB_CCR.IC = 1
     asm volatile("dsb" ::: "memory");
     asm volatile("isb" ::: "memory");
+
+    // 1d. Invalidate all L1 D-Cache sets/ways and enable 16 KB L1 D-Cache (caches Flash .rodata
+    //     lookup tables; DTCMRAM is 0-WS non-cached TCM, RAM_D2 is MPU Non-Cacheable for DMA)
+    {
+        navpod::stm32h7::reg32(navpod::stm32h7::kScbCsselrAddr) = 0U;  // L1 Data Cache
+        asm volatile("dsb" ::: "memory");
+        const uint32_t ccsidr = navpod::stm32h7::reg32(navpod::stm32h7::kScbCcsidrAddr);
+        const uint32_t max_sets = (ccsidr >> 13U) & 0x7FFFU;
+        const uint32_t max_ways = (ccsidr >> 3U) & 0x3FFU;
+        for (uint32_t s = 0U; s <= max_sets; ++s) {
+            for (uint32_t w = 0U; w <= max_ways; ++w) {
+                navpod::stm32h7::reg32(navpod::stm32h7::kScbDciswAddr) =
+                    ((w & 0x3U) << 30U) | ((s & 0x1FFU) << 5U);
+            }
+        }
+        asm volatile("dsb" ::: "memory");
+        navpod::stm32h7::reg32(navpod::stm32h7::kScbCcrAddr) |= (1U << 16U);  // SCB_CCR.DC = 1
+        asm volatile("dsb" ::: "memory");
+        asm volatile("isb" ::: "memory");
+    }
 
     // 2. Copy initialized .data from Flash into DTCMRAM
     uint32_t* src = &_sidata;
@@ -57,6 +100,14 @@ void Reset_Handler() {
     // 3. Zero-initialize .bss in DTCMRAM
     dst = &_sbss;
     while (dst < &_ebss) {
+        *dst++ = 0U;
+    }
+
+    // 3b. Enable D2 SRAM1 clock (stays active during WFI) and zero-initialize .dma_buffer
+    navpod::stm32h7::rcc()->AHB2ENR |= (1U << 29U);  // SRAM1EN
+    (void)navpod::stm32h7::rcc()->AHB2ENR;
+    dst = &_sdma;
+    while (dst < &_edma) {
         *dst++ = 0U;
     }
 
@@ -93,7 +144,7 @@ const IsrFn kVectorTable[16U + 40U] = {
     // External IRQs 0..39
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,  //  0.. 3
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,  //  4.. 7
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler,  //  8..11
+    Default_Handler, Default_Handler, Default_Handler, DMA1_Stream0_IRQHandler,  //  8..11
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,  // 12..15
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,  // 16..19
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,  // 20..23

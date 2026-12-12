@@ -155,6 +155,21 @@ void test_scaling_bias_cal_and_90deg_bench_tilt() {
 
     std::printf("  [PASS] 12-byte SPI burst unpack, gyro bias cal, FRD tilt (roll=%.2f deg, pitch=%.2f deg)\n",
                 static_cast<double>(roll_deg), static_cast<double>(pitch_deg));
+
+    // Verify zero-copy DMA decode_burst() matches polling read_sample() bit-for-bit
+    std::array<uint8_t, Ism330dhcx<MockIsmSpi>::kBurstBytes> raw_dma{};
+    raw_dma[0] = 0xFFU;
+    for (std::size_t i = 0U; i < 12U; ++i) {
+        raw_dma[1U + i] = spi.regs[0x22U + i];
+    }
+    ImuSample s_poll{};
+    ImuSample s_dma{};
+    assert(imu.read_sample(t_us, s_poll) == BusStatus::Ok);
+    imu.decode_burst(raw_dma.data(), t_us, s_dma);
+    assert(s_dma.timestamp_us == s_poll.timestamp_us);
+    assert(s_dma.ax == s_poll.ax && s_dma.ay == s_poll.ay && s_dma.az == s_poll.az);
+    assert(s_dma.gx == s_poll.gx && s_dma.gy == s_poll.gy && s_dma.gz == s_poll.gz);
+    std::printf("  [PASS] DMA decode_burst() bit-exact parity with polling read_sample()\n");
 }
 
 }  // namespace

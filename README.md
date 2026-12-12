@@ -35,19 +35,20 @@ Bare-metal C++23 GPS-denied navigation and electronic-warfare (EW) spoof-detecti
 
 ## Measured Silicon Performance (NUCLEO-H753ZI @ 64 MHz HSI, 200 Hz)
 
-All on-target timings are measured directly with the Cortex-M7 cycle counter (`DWT->CYCCNT`) and streamed over MAVLink `NAMED_VALUE_FLOAT`. Enabling the 16 KB L1 I-Cache (with `.data`/`.bss`/stack in zero-wait-state `DTCMRAM`), adding `-fno-math-errno` (`VSQRT.F32`), and moving `USART3 TX` to a 1024-byte interrupt-driven SPSC ring eliminated the 35 ms telemetry busy-wait stall and cut execution time in half:
+All on-target timings are measured directly with the Cortex-M7 cycle counter (`DWT->CYCCNT`) and streamed over MAVLink `NAMED_VALUE_FLOAT`. Moving from polling TX + uncached Flash → L1 I-Cache + async UART TX → **SPI1 DMA (`DMA1`/`DMAMUX1`, `RAM_D2` @ `0x30000000`) + MPU Non-Cacheable Region 0 + L1 D-Cache** cut ISR CPU blocking by **8.75x** and total loop WCET to **1.26% CPU** ([`docs/bringup/08_spi1_dma_live.txt`](docs/bringup/08_spi1_dma_live.txt)):
 
-| Metric | Baseline (Polling TX, No I-Cache) | Optimized (L1 I-Cache + Async TX) | Change |
-|---|---:|---:|---|
-| `dr_avg_us` (`DeadReckoning::update_imu`) | `61.50 µs` | **`30.39 µs`** | **2.02x faster** (`-50.6%`) |
-| `dr_wcet_us` (worst-case DR) | `70.80 µs` | **`38.09 µs`** | **1.86x faster** (`-46.2%`) |
-| `enc_max_us` (MAVLink v2 encode) | `24.55 µs` | **`13.08 µs`** | **1.88x faster** (`-46.7%`) |
-| `spi_avg_us` (13-byte SPI1 burst @ 2 MHz) | `60.49 µs` | **`57.98 µs`** | `-4.1%` |
-| `spoof_us` (on-chip chi-sq NIS + FSM) | — | **`5.38 µs`** | Deterministic |
-| `e2e_max_us` (full main-loop WCET) | — | **`78.83 µs`** | **1.58% CPU** of 5,000 µs budget |
-| `ring_hwm` (IMU SPSC ring backlog) | `4 / 64` | **`0 / 64`** | Zero backlog |
-| Overruns (`ring_ovr / rx_ovr / tx_ovr / spi_err`) | `0 / — / — / —` | **`0 / 0 / 0 / 0`** | 834 RX frames, 0 drops |
-| Flash / DTCMRAM / Heap symbols | `17,884 B / — / 0` | **`21,840 B / 4,864 B / 0`** | Zero heap verified via `nm` |
+| Metric | Baseline (Polling TX, No Cache) | I-Cache + Async TX (Polled SPI) | **SPI1 DMA + MPU + I+D-Cache** | Total Gain |
+|---|---:|---:|---:|---|
+| `isr_avg_us` (CPU time inside IMU ISR) | `60.49 µs` | `57.98 µs` | **`6.63 µs`** (`8.48 µs` max) | **8.75x less ISR blocking** (`-88.6%`) |
+| `spi_avg_us` (13B SPI1 wire @ 2 MHz) | `60.49 µs` | `57.98 µs` | **`57.12 µs`** (background DMA) | Hardware-offloaded |
+| `dr_avg_us` (`DeadReckoning::update_imu`) | `61.50 µs` | `30.39 µs` | **`23.11 µs`** | **2.66x faster** (`-62.4%`) |
+| `dr_wcet_us` (worst-case DR) | `70.80 µs` | `38.09 µs` | **`31.09 µs`** | **2.28x faster** (`-56.1%`) |
+| `enc_max_us` (MAVLink v2 encode) | `24.55 µs` | `13.08 µs` | **`10.80 µs`** | **2.27x faster** (`-56.0%`) |
+| `spoof_us` (on-chip chi-sq NIS + FSM) | — | `5.38 µs` | **`5.38 µs`** | Deterministic |
+| `e2e_max_us` (full main-loop WCET) | — | `78.83 µs` | **`62.97 µs`** | **1.26% CPU** of 5,000 µs budget |
+| `ring_hwm` (IMU SPSC ring backlog) | `4 / 64` | `0 / 64` | **`0 / 64`** | Zero backlog |
+| Errors (`ring / rx / tx / spi / dma`) | `0 / — / — / — / —` | `0 / 0 / 0 / 0 / —` | **`0 / 0 / 0 / 0 / 0`** | >57k DMA bursts, 0 drops |
+| Flash / DTCM / RAM_D2 / Heap | `17.9 KB / — / — / 0` | `21.8 KB / 4.9 KB / 0 / 0` | **`22.5 KB / 5.5 KB / 64 B / 0`** | Zero heap verified via `nm` |
 
 **Stationary IMU calibration (`docs/bringup/04_imu_cal_and_tilt.txt`):** 2 s boot gyro bias calibration reduced yaw drift from `1.67 °/s` to **`-0.003 °/s`** (550x reduction); dynamic desk tilt verified smooth roll (`-30.0°..+44.4°`) and pitch (`-46.7°..+20.7°`).
 
