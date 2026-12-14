@@ -106,12 +106,60 @@ static void test_concurrent_spsc() {
     assert(rb.empty());
 }
 
+static void test_frame_publication() {
+    SpscRingBuffer<uint8_t, 8> rb;
+    const uint8_t a[]{1, 2, 3, 4, 5};
+    const uint8_t b[]{6, 7, 8, 9};
+    const uint8_t oversized[8]{};
+    assert(rb.try_push_all({}));
+    assert(!rb.try_push_all(oversized) && rb.empty());
+    assert(rb.try_push_all(a));
+    assert(!rb.try_push_all(b) && rb.size() == 5U);
+    assert(rb.overruns() == 2U);
+    uint8_t byte{};
+    assert(rb.pop(byte) && byte == 1U);
+    assert(rb.pop(byte) && byte == 2U);
+    assert(rb.try_push_all(b) && rb.full());  // wraps, exactly fits
+    for (uint8_t expected = 3U; expected <= 9U; ++expected) {
+        assert(rb.pop(byte) && byte == expected);
+    }
+    assert(rb.empty());
+}
+
+static void test_concurrent_batches() {
+    SpscRingBuffer<uint32_t, 16> rb;
+    constexpr uint32_t count = 90'000U;
+    std::thread producer([&]() {
+        for (uint32_t i = 0U; i < count; i += 3U) {
+            const uint32_t batch[]{i, i + 1U, i + 2U};
+            while (!rb.try_push_all(batch)) {
+                std::this_thread::yield();
+            }
+        }
+    });
+    for (uint32_t i = 0U; i < count; ++i) {
+        uint32_t value{};
+        while (!rb.pop(value)) {
+            std::this_thread::yield();
+        }
+        assert(value == i);
+        // Seeing the first item guarantees the rest of its batch is published.
+        if (i % 3U == 0U) {
+            assert(rb.size() >= 2U);
+        }
+    }
+    producer.join();
+    assert(rb.empty());
+}
+
 int main() {
+    test_concurrent_batches();
+    test_frame_publication();
     test_initial_state();
     test_full_and_overruns();
     test_fifo_and_empty_pop();
     test_wraparound();
     test_concurrent_spsc();
-    std::printf("test_ring_buffer: all 5 tests passed\n");
+    std::printf("test_ring_buffer: all 7 tests passed\n");
     return 0;
 }

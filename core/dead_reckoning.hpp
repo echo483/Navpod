@@ -58,7 +58,8 @@ public:
     //   2. Applies magnitude-gated accelerometer tilt correction.
     //   3. Accumulates body roll/pitch rates for window-averaged optical-flow de-rotation.
     void update_imu(const ImuSample& imu) noexcept {
-        if (!is_finite_imu(imu)) {
+        // A replay must not contribute to the next flow window or fallback rate.
+        if ((has_imu_ts_ && imu.timestamp_us <= last_imu_ts_us_) || !is_finite_imu(imu)) {
             return;
         }
 
@@ -83,10 +84,6 @@ public:
                 est_.attitude.pitch = std::atan2(
                     imu.ax, std::sqrt(imu.ay * imu.ay + imu.az * imu.az));
             }
-            return;
-        }
-
-        if (imu.timestamp_us <= last_imu_ts_us_) {
             return;
         }
 
@@ -175,6 +172,11 @@ public:
     //   4. Subtracts body rotation rates -> body-frame velocity -> NED velocity.
     //   5. Integrates NED North/East position via trapezoidal integration.
     [[nodiscard]] NavEstimate update_flow(const RawFlowSample& flow) noexcept {
+        // Check ordering per stream. Only a new flow frame closes a window.
+        if (has_flow_ts_ && flow.timestamp_us <= last_flow_ts_us_) {
+            return est_;
+        }
+
         // Consume window-averaged body gyro rates for this flow frame
         const float avg_gx = (gyro_samples_ > 0U)
                                  ? (gyro_sum_x_ / static_cast<float>(gyro_samples_))
@@ -190,7 +192,7 @@ public:
         est_.flow_quality = flow.quality;
 
         float dt_s = 0.0f;
-        if (has_flow_ts_ && flow.timestamp_us > last_flow_ts_us_) {
+        if (has_flow_ts_) {
             dt_s = static_cast<float>(flow.timestamp_us - last_flow_ts_us_) * 1.0e-6f;
         }
         has_flow_ts_ = true;

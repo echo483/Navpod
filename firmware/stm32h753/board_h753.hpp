@@ -157,6 +157,27 @@ inline void usart3_write(const uint8_t* data, std::size_t len) noexcept {
 //     D11 = PB5 (SPI1_MOSI, AF5 — note: D11 is PB5 on MB1364, NOT PA7!)
 //     D10 = PD14 (GPIO software CS, active LOW)
 // ============================================================================
+inline constexpr uint32_t kImuPeriodUs = 5'000U;
+inline constexpr uint32_t kDmaWaitCycles = kSysClkHz / 100'000U;  // 10 us of polling
+inline constexpr uint32_t kDmaClear = 0x3DU | (0x3DU << 6U);  // streams 0 + 1
+inline constexpr uint32_t kRxIrq = (1U << 5U) | (1U << 3U) | (1U << 2U); // TC, TE, DME
+inline constexpr uint32_t kSpiEot = 1U << 3U;
+[[nodiscard]] constexpr bool spi_dma_ok(uint32_t lisr, uint32_t sr) noexcept {
+    constexpr uint32_t rx_complete = 1U << 5U;
+    // DMA1 streams 0 and 1: direct-mode and transfer errors.
+    constexpr uint32_t dma_errors = (1U << 2U) | (1U << 3U) | (1U << 8U) | (1U << 9U);
+    // STM32H753 SPI_SR: UDR, OVR, TIFRE, MODF.
+    constexpr uint32_t spi_errors = (1U << 5U) | (1U << 6U) | (1U << 8U) | (1U << 9U);
+    return (lisr & (rx_complete | dma_errors)) == rx_complete &&
+           (sr & (kSpiEot | spi_errors)) == kSpiEot;
+}
+static_assert(spi_dma_ok(0x20U, 0x08U));
+static_assert(!spi_dma_ok(0x20U, 0U));     // no EOT
+static_assert(!spi_dma_ok(0U, 0x08U));     // no RX completion
+static_assert(!spi_dma_ok(0x28U, 0x08U));  // RX error
+static_assert(!spi_dma_ok(0x220U, 0x08U)); // TX error
+static_assert(!spi_dma_ok(0x20U, 0x48U));  // SPI overrun
+
 class Spi1Device {
 public:
     void init() noexcept {
@@ -252,20 +273,16 @@ public:
     //   Buffers MUST reside in RAM_D2 (0x30000000, MPU Non-Cacheable) because
     //   DMA1 cannot access CPU-private DTCMRAM (0x20000000).
     // ========================================================================
-    void init_dma() noexcept {
+    [[nodiscard]] bool init_dma() noexcept {
         auto* r = stm32h7::rcc();
         r->AHB1ENR |= (1U << 0U);   // DMA1EN
         r->AHB2ENR |= (1U << 29U);  // SRAM1EN (keeps D2 SRAM1 alive across WFI)
         (void)r->AHB2ENR;
 
         // Disable streams before configuring DMAMUX1
-        auto* rx_s = stm32h7::dma1_stream0();
-        auto* tx_s = stm32h7::dma1_stream1();
-        rx_s->CR = 0U;
-        tx_s->CR = 0U;
-        while (((rx_s->CR | tx_s->CR) & 1U) != 0U) {
+        if (!stop_streams()) {
+            return false;
         }
-        stm32h7::dma1()->LIFCR = (0x3DU << 0U) | (0x3DU << 6U);
 
         // Route DMAMUX1 Ch0 -> SPI1_RX (req 37), Ch1 -> SPI1_TX (req 38)
         stm32h7::dmamux1_ch(0U)->CCR = stm32h7::kDmamux1Spi1Rx;
@@ -275,12 +292,12 @@ public:
         nvic_set_priority(stm32h7::kDma1Stream0Irqn, 2U);
         stm32h7::reg32(stm32h7::kNvicIser0Addr) = (1U << stm32h7::kDma1Stream0Irqn);
         asm volatile("dsb" ::: "memory");
+        return true;
     }
 
     [[nodiscard]] bool dma_busy() const noexcept { return dma_busy_; }
-    [[nodiscard]] uint32_t dma_start_cycles() const noexcept { return dma_start_cycles_; }
 
-    // Kicks an asynchronous full-duplex SPI1 DMA transfer and returns in ~2-3 us.
+    // Kick an asynchronous full-duplex SPI1 DMA transfer.
     // Completion fires DMA1_Stream0_IRQHandler -> call finish_dma_transfer().
     [[nodiscard]] bool start_dma_transfer(const uint8_t* tx_d2,
                                           uint8_t* rx_d2,
@@ -293,7 +310,11 @@ public:
         auto* rx_s = stm32h7::dma1_stream0();
         auto* tx_s = stm32h7::dma1_stream1();
 
-        d->LIFCR = (0x3DU << 0U) | (0x3DU << 6U);  // clear Stream 0 & Stream 1 flags
+        // An abort can time out. Never rewrite an enabled stream.
+        if (((rx_s->CR | tx_s->CR) & 1U) != 0U && !stop_streams()) {
+            return false;
+        }
+        d->LIFCR = kDmaClear;
 
         // Configure SPI1 while SPE=0: 2.0 MHz (MBR=/32), TXDMAEN(15) | RXDMAEN(14), 8-bit
         s->CR1 = (1U << 12U);  // SPE=0, SSI=1
@@ -328,59 +349,64 @@ public:
         return true;
     }
 
-    // Called from DMA1_Stream0_IRQHandler: clears flags, waits bounded EOT, raises CS.
-    [[nodiscard]] bool finish_dma_transfer(uint32_t& bus_cycles_out) noexcept {
-        auto* s = stm32h7::spi1();
-        auto* d = stm32h7::dma1();
-        auto* rx_s = stm32h7::dma1_stream0();
-        auto* tx_s = stm32h7::dma1_stream1();
+    enum class Completion : uint8_t { Ignored, Error, Ok };
 
-        const uint32_t lisr = d->LISR;
-        d->LIFCR = (0x3DU << 0U) | (0x3DU << 6U);
-
-        rx_s->CR &= ~1U;
-        tx_s->CR &= ~1U;
-
-        // Wait boundedly (max 10 us = 640 cycles) for SPI1 EOT before raising CS
-        const uint32_t w0 = dwt_cycles();
-        while ((s->SR & (1U << 3U)) == 0U &&
-               static_cast<uint32_t>(dwt_cycles() - w0) < 640U) {
+    [[nodiscard]] Completion finish_dma_transfer(uint32_t& bus_cycles_out) noexcept {
+        const uint32_t lisr = stm32h7::dma1()->LISR;
+        // A pending NVIC entry can outlive an abort. Do not stop a fresh transfer.
+        if ((lisr & kRxIrq) == 0U) {
+            return Completion::Ignored;
         }
-        last_sr_ = s->SR;
-        s->IFCR = (1U << 3U) | (1U << 4U);  // EOTC | TXTFC
-        s->CR1 = (1U << 12U);               // SPE=0, keep SSI=1
+        stm32h7::dma1()->LIFCR = kDmaClear;
+        if (!dma_busy_) {
+            return Completion::Ignored;
+        }
+
+        auto* s = stm32h7::spi1();
+        const uint32_t start = dwt_cycles();
+        uint32_t status = s->SR;
+        while ((status & kSpiEot) == 0U && dwt_cycles() - start < kDmaWaitCycles) {
+            status = s->SR;
+        }
+        if (!spi_dma_ok(lisr, status)) {
+            (void)abort_dma();
+            return Completion::Error;
+        }
+        // Normal-mode streams disable themselves on completion.
+        s->IFCR = (1U << 3U) | (1U << 4U);
+        s->CR1 = 1U << 12U;
         cs_high();
-
-        bus_cycles_out = static_cast<uint32_t>(dwt_cycles() - dma_start_cycles_);
+        bus_cycles_out = dwt_cycles() - dma_start_cycles_;
         dma_busy_ = false;
-
-        const bool tc_ok = (lisr & (1U << 5U)) != 0U;          // TCIF0
-        const bool err = (lisr & ((1U << 3U) | (1U << 2U))) != 0U;  // TEIF0 | DMEIF0
-        return tc_ok && !err;
+        return Completion::Ok;
     }
 
-    // Self-healing abort if a previous DMA transfer stalled (e.g. disconnected wire).
-    void abort_dma() noexcept {
+    [[nodiscard]] bool abort_dma() noexcept {
+        const bool stopped = stop_streams();
         auto* s = stm32h7::spi1();
-        auto* d = stm32h7::dma1();
-        auto* rx_s = stm32h7::dma1_stream0();
-        auto* tx_s = stm32h7::dma1_stream1();
-
-        rx_s->CR &= ~1U;
-        tx_s->CR &= ~1U;
-        const uint32_t w0 = dwt_cycles();
-        while (((rx_s->CR | tx_s->CR) & 1U) != 0U &&
-               static_cast<uint32_t>(dwt_cycles() - w0) < 640U) {
-        }
-        d->LIFCR = (0x3DU << 0U) | (0x3DU << 6U);
-        last_sr_ = s->SR;
+        s->CR1 = 1U << 12U;
         s->IFCR = 0xFFFFFFFFU;
-        s->CR1 = (1U << 12U);  // SPE=0, SSI=1
         cs_high();
-        dma_busy_ = false;
+        dma_busy_ = false;  // late IRQs cannot publish an aborted packet
+        return stopped;
     }
 
 private:
+    [[nodiscard]] static bool stop_streams() noexcept {
+        auto* rx = stm32h7::dma1_stream0();
+        auto* tx = stm32h7::dma1_stream1();
+        rx->CR &= ~1U;
+        tx->CR &= ~1U;
+        const auto start = dwt_cycles();
+        while (((rx->CR | tx->CR) & 1U) != 0U) {
+            if (dwt_cycles() - start >= kDmaWaitCycles) {
+                return false;
+            }
+        }
+        stm32h7::dma1()->LIFCR = kDmaClear;
+        return true;
+    }
+
     uint32_t last_sr_{0U};
     volatile bool dma_busy_{false};
     uint32_t dma_start_cycles_{0U};
@@ -400,7 +426,7 @@ inline void tim2_start_200hz() noexcept {
     auto* t = stm32h7::tim2();
     t->CR1 = 0U;
     t->PSC = 63U;     // 64 MHz / (63 + 1) = 1.000 MHz tick (1 us)
-    t->ARR = 4999U;   // 5000 ticks = 5,000 us = 200.000 Hz
+    t->ARR = kImuPeriodUs - 1U;   // 5000 ticks = 5,000 us = 200.000 Hz
     t->CNT = 0U;
     t->EGR = 1U;      // UG: latch PSC/ARR immediately
     t->SR = 0U;       // clear UIF set by UG

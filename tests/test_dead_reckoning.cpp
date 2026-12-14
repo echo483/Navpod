@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <numbers>
 
 using navpod::AttitudeRad;
@@ -434,15 +435,34 @@ void test_end_to_end_contested_ew_mission() {
     assert(drift_pct < 3.5f);       // bounded by RSS(1.5% flow scale, sin(1.5 deg)=2.62% yaw bias, gyro drift)
 }
 
+void test_stale_samples_preserve_gyro_window() {
+    DeadReckoning dr;
+    dr.update_imu({1000U, 0.0f, 0.0f, -kG, 0.0f, 0.0f, 0.0f});
+    for (const uint64_t t : {1000U, 999U}) {
+        dr.update_imu({t, 0.0f, 0.0f, -kG, 1.0f, 1.0f, 0.0f});
+    }
+    const auto first = dr.update_flow({1000U, 0.0f, 0.0f, 2.0f, 200U, 1U});
+    assert(first.valid && first.vn_mps == 0.0f && first.ve_mps == 0.0f);
+    dr.update_imu({2000U, 0.0f, 0.0f, -kG, 0.0f, 0.0f, 0.0f});
+    for (const uint64_t t : {1000U, 999U}) {
+        const auto stale = dr.update_flow({t, 1.0f, 1.0f, 1.0f, 0U, 0U});
+        assert(stale.timestamp_us == 2000U && stale.valid);
+    }
+    dr.update_imu({3000U, 0.0f, 0.0f, -kG, 0.2f, 0.0f, 0.0f});
+    const auto next = dr.update_flow({3000U, 0.1f, 0.0f, 2.0f, 200U, 1U});
+    assert(next.valid && std::fabs(next.ve_mps) < 1.0e-6f);
+}
+
 }  // namespace
 
 int main() {
     std::printf("Running test_dead_reckoning:\n");
+    test_stale_samples_preserve_gyro_window();
     test_hover_gyro_rejection_and_spoof_immunity();
     test_slant_range_projection();
     test_400m_square_and_yaw_seam();
     test_sensor_envelope_gating();
     test_end_to_end_contested_ew_mission();
-    std::printf("test_dead_reckoning: all 5 tests passed\n");
+    std::printf("test_dead_reckoning: all 6 tests passed\n");
     return 0;
 }

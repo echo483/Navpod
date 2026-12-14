@@ -24,14 +24,15 @@ using namespace navpod;
 template <typename T>
 inline void do_not_optimize(const T& val) noexcept {
 #if defined(NAVPOD_HAS_GOOGLE_BENCHMARK)
-    benchmark::DoNotOptimize(val);
+    auto observed = val;
+    benchmark::DoNotOptimize(observed);
 #else
     asm volatile("" : : "r,m"(val) : "memory");
 #endif
 }
 
 ImuSample make_imu(uint64_t t_us) noexcept {
-    return ImuSample{t_us, 0.02f, -0.01f, 0.005f, 0.12f, -0.08f, -9.805f};
+    return ImuSample{t_us, 0.12f, -0.08f, -9.805f, 0.02f, -0.01f, 0.005f};
 }
 
 #if defined(NAVPOD_HAS_GOOGLE_BENCHMARK)
@@ -48,11 +49,28 @@ static void BM_SpscRingPushPop(benchmark::State& state) {
 }
 BENCHMARK(BM_SpscRingPushPop);
 
+static void BM_UartFrameRoundTrip(benchmark::State& state) {
+    SpscRingBuffer<uint8_t, 1024> ring;
+    uint8_t frame[40]{};
+    uint8_t out[40]{};
+    for (auto _ : state) {
+        benchmark::DoNotOptimize(frame);
+        (void)ring.try_push_all(frame);
+        for (auto& byte : out) {
+            (void)ring.pop(byte);
+        }
+        benchmark::DoNotOptimize(out);
+    }
+}
+BENCHMARK(BM_UartFrameRoundTrip);
+
 static void BM_DeadReckoningUpdateImu(benchmark::State& state) {
     DeadReckoning dr;
     uint64_t t = 5000U;
     for (auto _ : state) {
-        dr.update_imu(make_imu(t));
+        auto imu = make_imu(t);
+        benchmark::DoNotOptimize(imu);
+        dr.update_imu(imu);
         t += 5000U;
         do_not_optimize(dr.estimate());
     }
@@ -63,8 +81,11 @@ static void BM_SpoofDetectorUpdate(benchmark::State& state) {
     SpoofDetector det;
     uint64_t t = 10'000U;
     for (auto _ : state) {
-        const GpsSample gps{t, 5.1f, -1.9f, 0.9f, 3U};
-        const FlowSample fl{t, 5.0f, -2.0f, 3.5f, 220U};
+        GpsSample gps{t, 5.1f, -1.9f, 0.9f, 3U};
+        FlowSample fl{t, 5.0f, -2.0f, 3.5f, 220U};
+        // Keep the compiler from precomputing the residual for fixed inputs.
+        benchmark::DoNotOptimize(gps);
+        benchmark::DoNotOptimize(fl);
         const auto res = det.update(gps, fl, t);
         t += 10'000U;
         do_not_optimize(res);
@@ -79,6 +100,7 @@ static void BM_MavlinkV2EncodeAttitude(benchmark::State& state) {
     const mav::MsgAttitude msg{1234U, 0.02f, -0.03f, 0.5f, 0.01f, -0.01f, 0.005f};
     for (auto _ : state) {
         const std::size_t n = mav::encode_attitude(buf, sizeof(buf), seq++, 1U, 191U, msg, &tx);
+        benchmark::DoNotOptimize(buf);
         do_not_optimize(n);
     }
 }
@@ -88,19 +110,7 @@ static void BM_MavlinkV2ParseGpsRawInt(benchmark::State& state) {
     uint8_t wire[mav::kMaxFrameBytes]{};
     TxLinkStats tx{};
     const mav::MsgGpsRawInt raw{1'000'000ULL, 340522000, -1182437000, 100000, 90U, 120U, 500U, 9000U, 3U, 12U};
-    uint8_t payload[30]{};
-    mav::pack_u64(payload + 0U, raw.time_usec);
-    mav::pack_i32(payload + 8U, raw.lat);
-    mav::pack_i32(payload + 12U, raw.lon);
-    mav::pack_i32(payload + 16U, raw.alt);
-    mav::pack_u16(payload + 20U, raw.eph);
-    mav::pack_u16(payload + 22U, raw.epv);
-    mav::pack_u16(payload + 24U, raw.vel);
-    mav::pack_u16(payload + 26U, raw.cog);
-    payload[28U] = raw.fix_type;
-    payload[29U] = raw.satellites_visible;
-    const std::size_t len = mav::encode_frame(
-        wire, sizeof(wire), mav::kMsgGpsRawInt, 1U, 1U, 1U, payload, 30U, &tx);
+    const std::size_t len = mav::encode_gps_raw_int(wire, sizeof(wire), 1U, 1U, 1U, raw, &tx);
 
     mav::Parser parser;
     mav::Frame frame{};
@@ -109,6 +119,7 @@ static void BM_MavlinkV2ParseGpsRawInt(benchmark::State& state) {
         for (std::size_t i = 0U; i < len; ++i) {
             ok = parser.parse_byte(wire[i], frame);
         }
+        benchmark::DoNotOptimize(frame);
         do_not_optimize(ok);
     }
 }

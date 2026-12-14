@@ -17,9 +17,8 @@ using namespace navpod::board;
 
 struct TimedImuPacket {
     ImuSample sample;
-    uint32_t spi_bus_cycles;   // total hardware SPI+DMA wire duration (CS low -> CS high)
-    uint32_t isr_cpu_cycles;   // actual CPU time spent in TIM2 kick + DMA1 completion ISRs
-    uint8_t bus_ok;
+    uint32_t spi_bus_cycles;  // DWT bracket around CS; not a wire-time guarantee
+    uint32_t isr_cpu_cycles;  // timed ISR regions, excludes publication and exception overhead
 };
 static_assert(std::is_trivially_copyable_v<TimedImuPacket>);
 
@@ -36,16 +35,30 @@ alignas(32) __attribute__((section(".dma_buffer"))) uint8_t g_spi_tx_dma[32];
 alignas(32) __attribute__((section(".dma_buffer"))) uint8_t g_spi_rx_dma[32];
 
 volatile uint32_t g_isr_ticks = 0U;
-volatile uint64_t g_pending_t_us = 0ULL;
+volatile uint64_t g_epoch_us = 0U;  // TIM2 update timestamp, single writer
+volatile uint32_t g_ring_hwm = 0U;  // DMA completion is the only writer
 volatile uint32_t g_tim2_kick_cycles = 0U;
 volatile uint32_t g_spi_errors = 0U;
 volatile uint32_t g_dma_errors = 0U;
 volatile uint32_t g_uart_rx_errors = 0U;
 
+// Foreground only, interrupts enabled. Retry if TIM2 rolled while reading
+// the 64-bit epoch or if its update is still pending. CNT advances in WFI.
+[[nodiscard]] uint64_t timer_now_us() noexcept {
+    auto* t = stm32h7::tim2();
+    uint64_t epoch;
+    uint32_t phase;
+    do {
+        epoch = g_epoch_us;
+        phase = t->CNT;
+    } while ((t->SR & 1U) != 0U || epoch != g_epoch_us);
+    return epoch + phase;
+}
+
 // Non-blocking USART3 TX enqueue: pushes into lock-free SPSC ring and arms TXEIE atomically.
 inline void usart3_write_async(const uint8_t* data, std::size_t len) noexcept {
-    for (std::size_t i = 0U; i < len; ++i) {
-        (void)g_uart_tx_ring.push(data[i]);
+    if (!g_uart_tx_ring.try_push_all({data, len})) {
+        return;  // tx_ovr counts rejected frames, never partial writes
     }
     auto* u = navpod::stm32h7::usart3();
     asm volatile("cpsid i" ::: "memory");
@@ -118,15 +131,16 @@ extern "C" void TIM2_IRQHandler() {
     }
     t->SR = 0U;
 
-    const uint32_t tick = g_isr_ticks + 1U;
-    g_isr_ticks = tick;
-    g_pending_t_us = static_cast<uint64_t>(tick) * 5000ULL;
+    g_isr_ticks = g_isr_ticks + 1U;
+    g_epoch_us = g_epoch_us + kImuPeriodUs;
 
-    // Self-heal if a previous DMA transfer never completed within the 5 ms period
+    // Abort if a previous DMA transfer never completed within the 5 ms period
     if (g_spi1.dma_busy()) {
-        g_spi1.abort_dma();
         g_dma_errors = g_dma_errors + 1U;
         g_spi_errors = g_spi_errors + 1U;
+        if (!g_spi1.abort_dma()) {
+            return;  // next tick retries shutdown before touching stream configuration
+        }
     }
 
     if (!g_spi1.start_dma_transfer(g_spi_tx_dma, g_spi_rx_dma,
@@ -136,25 +150,30 @@ extern "C" void TIM2_IRQHandler() {
     g_tim2_kick_cycles = static_cast<uint32_t>(dwt_cycles() - c0);
 }
 
-// DMA1 Stream 0 ISR (IRQ 11, NVIC prio 2): fires when all 13 SPI1 RX bytes land in RAM_D2.
+// DMA1 Stream 0 ISR (IRQ 11, NVIC prio 2): RX complete or DMA error.
 // Same NVIC priority as TIM2 -> hardware-guaranteed mutual exclusion without disabling IRQs.
 extern "C" void DMA1_Stream0_IRQHandler() {
     const uint32_t c0 = dwt_cycles();
-    uint32_t bus_cycles = 0U;
-    const bool ok = g_spi1.finish_dma_transfer(bus_cycles);
-
     TimedImuPacket pkt{};
-    pkt.spi_bus_cycles = bus_cycles;
-    pkt.bus_ok = ok ? 1U : 0U;
-    if (ok) {
-        g_imu.decode_burst(g_spi_rx_dma, g_pending_t_us, pkt.sample);
-    } else {
+    const auto result = g_spi1.finish_dma_transfer(pkt.spi_bus_cycles);
+    if (result == Spi1Device::Completion::Ignored) {
+        return;
+    }
+    if (result == Spi1Device::Completion::Error) {
         g_dma_errors = g_dma_errors + 1U;
         g_spi_errors = g_spi_errors + 1U;
+        return;
     }
+    g_imu.decode_burst(g_spi_rx_dma, g_epoch_us, pkt.sample);
     const uint32_t done_cycles = static_cast<uint32_t>(dwt_cycles() - c0);
     pkt.isr_cpu_cycles = g_tim2_kick_cycles + done_cycles;
-    (void)g_imu_ring.push(pkt);
+    if (g_imu_ring.push(pkt)) {
+        // Main cannot pop until this ISR returns.
+        const auto depth = static_cast<uint32_t>(g_imu_ring.size());
+        if (depth > g_ring_hwm) {
+            g_ring_hwm = depth;
+        }
+    }
 }
 
 // USART3 ISR (IRQ 39): full-duplex lock-free RX + TX feeding the 16-byte hardware FIFOs.
@@ -224,7 +243,7 @@ extern "C" void navpod_main() {
     g_imu.begin_gyro_cal();
     for (uint32_t i = 0U; i < 400U; ++i) {
         ImuSample s{};
-        if (g_imu.read_sample(static_cast<uint64_t>(i + 1U) * 5000ULL, s) == hal::BusStatus::Ok) {
+        if (g_imu.read_sample(static_cast<uint64_t>(i + 1U) * kImuPeriodUs, s) == hal::BusStatus::Ok) {
             g_imu.add_gyro_cal_sample(s);
         }
         delay_ms(5U);
@@ -238,10 +257,13 @@ extern "C" void navpod_main() {
     for (std::size_t i = 1U; i < drivers::Ism330dhcx<Spi1Device>::kBurstBytes; ++i) {
         g_spi_tx_dma[i] = 0x00U;
     }
-    g_spi1.init_dma();
-    send_statustext(6U, "NAVPOD: CAL DONE - TIM2 200Hz SPI1-DMA LIVE");
+    while (!g_spi1.init_dma()) {
+        send_statustext(3U, "NAVPOD: DMA NOT IDLE - RETRY");
+        delay_ms(500U);
+    }
+    send_statustext(6U, "NAVPOD: CAL DONE - TIM2 200Hz SPI1-DMA TIMING V2");
 
-    // 3. Start 200 Hz hardware timer ISR + USART3 RX IRQ and drain both lock-free SPSC rings
+    // 3. Foreground owns the parser and estimator; interrupts only publish inputs.
     DeadReckoning dr;
     SpoofDetector spoof;
     mav::Parser rx_parser;
@@ -265,7 +287,8 @@ extern "C" void navpod_main() {
     StageMetrics m_spoof{};
     StageMetrics m_enc{};
     StageMetrics m_e2e{};
-    uint32_t ring_hwm = 0U;
+    ReleaseTiming release{};
+    uint32_t last_report = 0U;
     uint32_t sample_count = 0U;
 
     tim2_start_200hz();
@@ -273,7 +296,9 @@ extern "C" void navpod_main() {
     while (true) {
         // 3a. Drain USART3 RX ring (raw GPS_RAW_INT, body-frame OPTICAL_FLOW, ATTITUDE, COMMAND_ACK)
         uint8_t rx_byte = 0U;
-        while (g_uart_rx_ring.pop(rx_byte)) {
+        // Bound work per pass even if the ISR keeps refilling the RX ring.
+        constexpr unsigned kRxBudget = 64U;
+        for (unsigned i = 0U; i < kRxBudget && g_uart_rx_ring.pop(rx_byte); ++i) {
             if (!rx_parser.parse_byte(rx_byte, rx_frame)) {
                 continue;
             }
@@ -281,7 +306,7 @@ extern "C" void navpod_main() {
             if (rx_frame.sysid != 1U || rx_frame.compid != 1U) {
                 continue;
             }
-            const uint64_t now_us = static_cast<uint64_t>(g_isr_ticks) * 5000ULL;
+            const uint64_t now_us = timer_now_us();
 
             if (rx_frame.msgid == mav::kMsgAttitude) {
                 mav::MsgAttitude ap_att{};
@@ -358,9 +383,47 @@ extern "C" void navpod_main() {
             }
         }
 
-        // 3b. Drain 200 Hz ISM330DHCX IMU ring (atomic sleep check avoids WFI wake race)
+        // A failed acquisition produces no packet. Still service the 2 Hz report.
+        const uint32_t tick = g_isr_ticks;
+        const uint32_t boot_ms = tick * (kImuPeriodUs / 1000U);
+        // Avoid starting a telemetry burst in the middle of a healthy DMA transfer.
+        // After one extra period, report even if every transfer is stalling.
+        const auto age = tick - last_report;
+        const bool report = age > 100U || (age == 100U && !g_spi1.dma_busy());
         TimedImuPacket pkt{};
-        if (!g_imu_ring.pop(pkt)) {
+        if (g_imu_ring.pop(pkt)) {
+            const uint32_t e2e_c0 = dwt_cycles();
+            m_spi.record_ns(cycles_to_ns(pkt.spi_bus_cycles));
+            m_isr.record_ns(cycles_to_ns(pkt.isr_cpu_cycles));
+
+            const uint32_t dr_c0 = dwt_cycles();
+            dr.update_imu(pkt.sample);
+            const uint32_t dr_done = dwt_cycles();
+            release.record(pkt.sample.timestamp_us, timer_now_us(), kImuPeriodUs);
+            m_dr.record_ns(cycles_to_ns(dr_done - dr_c0));
+
+            // 20 Hz at the nominal 200 Hz sample rate.
+            if (++sample_count % 10U == 0U) {
+                const auto& att = dr.estimate().attitude;
+                const mav::MsgAttitude att_msg{
+                    boot_ms,
+                    att.roll,
+                    att.pitch,
+                    att.yaw,
+                    pkt.sample.gx,
+                    pkt.sample.gy,
+                    pkt.sample.gz,
+                };
+                const uint32_t enc_c0 = dwt_cycles();
+                const std::size_t n = mav::encode_attitude(
+                    g_tx_buf, sizeof(g_tx_buf), g_mav_seq++, 1U, 191U, att_msg, &g_tx_stats);
+                m_enc.record_ns(cycles_to_ns(static_cast<uint32_t>(dwt_cycles() - enc_c0)));
+                if (n > 0U) {
+                    usart3_write_async(g_tx_buf, n);
+                }
+            }
+            m_e2e.record_ns(cycles_to_ns(dwt_cycles() - e2e_c0));
+        } else if (!report) {
             asm volatile("cpsid i" ::: "memory");
             if (g_imu_ring.empty() && g_uart_rx_ring.empty()) {
                 asm volatile("wfi" ::: "memory");
@@ -369,49 +432,8 @@ extern "C" void navpod_main() {
             continue;
         }
 
-        const uint32_t e2e_c0 = dwt_cycles();
-        const uint32_t depth = static_cast<uint32_t>(g_imu_ring.size());
-        if (depth > ring_hwm) {
-            ring_hwm = depth;
-        }
-
-        m_spi.record_ns(cycles_to_ns(pkt.spi_bus_cycles));
-        m_isr.record_ns(cycles_to_ns(pkt.isr_cpu_cycles));
-
-        if (pkt.bus_ok != 0U) {
-            const uint32_t dr_c0 = dwt_cycles();
-            dr.update_imu(pkt.sample);
-            m_dr.record_ns(cycles_to_ns(static_cast<uint32_t>(dwt_cycles() - dr_c0)));
-        }
-
-        ++sample_count;
-        const uint32_t boot_ms = static_cast<uint32_t>(g_isr_ticks) * 5U;
-
-        // 20 Hz MAVLink v2 ATTITUDE telemetry over USART3 ST-Link VCP
-        if ((sample_count % 10U) == 0U) {
-            const auto& att = dr.estimate().attitude;
-            const mav::MsgAttitude att_msg{
-                boot_ms,
-                att.roll,
-                att.pitch,
-                att.yaw,
-                pkt.sample.gx,
-                pkt.sample.gy,
-                pkt.sample.gz,
-            };
-            const uint32_t enc_c0 = dwt_cycles();
-            const std::size_t n = mav::encode_attitude(
-                g_tx_buf, sizeof(g_tx_buf), g_mav_seq++, 1U, 191U, att_msg, &g_tx_stats);
-            m_enc.record_ns(cycles_to_ns(static_cast<uint32_t>(dwt_cycles() - enc_c0)));
-            if (n > 0U) {
-                usart3_write_async(g_tx_buf, n);
-            }
-        }
-
-        m_e2e.record_ns(cycles_to_ns(static_cast<uint32_t>(dwt_cycles() - e2e_c0)));
-
-        // 2 Hz HEARTBEAT + un-ACKed EKF_SOURCE_SET retry + Cortex-M7 DWT observability
-        if ((sample_count % 100U) == 0U) {
+        if (report) {
+            last_report = tick - age % 100U;  // skip missed reports, never burst to catch up
             led_green_toggle();
             if (!src_acked && desired_src != 0U) {
                 if (cmd_confirm < 255U) {
@@ -427,11 +449,15 @@ extern "C" void navpod_main() {
             send_named_float(boot_ms, "dr_p99_us",  static_cast<float>(m_dr.percentile_upper_ns(99U)) * 1.0e-3f);
             send_named_float(boot_ms, "dr_wcet_us", static_cast<float>(m_dr.max_ns) * 1.0e-3f);
             send_named_float(boot_ms, "enc_max_us", static_cast<float>(m_enc.max_ns) * 1.0e-3f);
+            send_named_float(boot_ms, "tim_dr_us", static_cast<float>(release.max_us));
+            send_named_float(boot_ms, "dr_late", static_cast<float>(release.late));
+            // Legacy consumer-only duration retained for old capture comparisons.
             send_named_float(boot_ms, "e2e_max_us", static_cast<float>(m_e2e.max_ns) * 1.0e-3f);
             send_named_float(boot_ms, "ring_ovr",   static_cast<float>(g_imu_ring.overruns()));
-            send_named_float(boot_ms, "ring_hwm",   static_cast<float>(ring_hwm));
+            send_named_float(boot_ms, "ring_hwm",   static_cast<float>(g_ring_hwm));
             send_named_float(boot_ms, "rx_ovr",     static_cast<float>(g_uart_rx_ring.overruns()));
             send_named_float(boot_ms, "tx_ovr",     static_cast<float>(g_uart_tx_ring.overruns()));
+            send_named_float(boot_ms, "uart_err",   static_cast<float>(g_uart_rx_errors));
             send_named_float(boot_ms, "spi_err",    static_cast<float>(g_spi_errors));
             send_named_float(boot_ms, "dma_err",    static_cast<float>(g_dma_errors));
             send_named_float(boot_ms, "ew_nis",     spoof.last_nis());

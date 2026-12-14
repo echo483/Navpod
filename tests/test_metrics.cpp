@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 using namespace navpod;
 using namespace navpod::mav;
@@ -20,6 +21,35 @@ using Clock = std::chrono::steady_clock;
 [[nodiscard]] uint32_t elapsed_ns(Clock::time_point start, Clock::time_point end) noexcept {
     const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
     return (ns > 0) ? static_cast<uint32_t>(ns) : 0U;
+}
+
+void test_release_timing() {
+    ReleaseTiming timing{};
+    constexpr uint64_t start = 4'294'965'000ULL;  // cross 32-bit microsecond rollover
+    timing.record(start, start + 4999U, 5000U);
+    assert(timing.max_us == 4999U && timing.late == 0U);
+    timing.record(start, start + 5000U, 5000U);
+    assert(timing.max_us == 5000U && timing.late == 1U);
+    timing.record(start, start + 10'045U, 5000U);  // one late sample, not two
+    timing.record(start, start + 90U, 5000U);
+    assert(timing.max_us == 10'045U && timing.late == 2U);
+
+    const auto round_trip = [](const char* key, float value) {
+        uint8_t wire[kMaxFrameBytes]{};
+        const auto n = encode_named_value_float(wire, sizeof(wire), 0U, 1U, 191U, 500U, key, value);
+        assert(n > 0U);
+        Parser parser;
+        Frame frame{};
+        for (std::size_t i = 0; i < n; ++i) {
+            assert(parser.parse_byte(wire[i], frame) == (i + 1U == n));
+        }
+        MsgNamedValueFloat out{};
+        assert(decode_named_value_float(frame, out));
+        assert(std::strncmp(out.name.data(), key, out.name.size()) == 0);
+        assert(out.value == value && out.time_boot_ms == 500U);
+    };
+    round_trip("tim_dr_us", static_cast<float>(timing.max_us));
+    round_trip("dr_late", static_cast<float>(timing.late));
 }
 
 void test_stage_histogram_and_percentiles() {
@@ -196,8 +226,9 @@ void test_full_pipeline_observability() {
 
 int main() {
     std::printf("Running test_metrics:\n");
+    test_release_timing();
     test_stage_histogram_and_percentiles();
     test_full_pipeline_observability();
-    std::printf("test_metrics: all 2 tests passed\n");
+    std::printf("test_metrics: all 3 tests passed\n");
     return 0;
 }

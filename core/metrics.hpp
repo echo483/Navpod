@@ -10,12 +10,28 @@
 
 namespace navpod {
 
+// Completed samples only. Peripheral faults and queue drops have separate counters.
+struct ReleaseTiming {
+    uint64_t max_us{};
+    uint32_t late{};
+
+    constexpr void record(uint64_t release_us, uint64_t done_us, uint32_t period_us) noexcept {
+        const auto elapsed = done_us - release_us;
+        if (elapsed >= period_us) {
+            ++late;
+        }
+        if (elapsed > max_us) {
+            max_us = elapsed;
+        }
+    }
+};
+
 // Zero-heap, O(1) latency & jitter profiler for real-time pipeline stages.
 // Platform-agnostic: caller passes elapsed nanoseconds (steady_clock on Linux host,
 // DWT->CYCCNT scaled to ns on STM32H7 Cortex-M7).
 //
 // Power-of-2 histogram uses C++23 std::bit_width (compiles to single ARM CLZ / x86 LZCNT)
-// to report exact O(1) p50 / p95 / p99 upper bounds in 48 bytes of SRAM without sorting.
+// to report percentile upper bounds without sorting. Only the buckets occupy 48 bytes.
 struct StageMetrics {
     static constexpr std::size_t kNumBuckets = 12U;
     static constexpr uint32_t kMinBucketUpperNs = 128U;  // bucket 0: [0, 128) ns
@@ -24,7 +40,7 @@ struct StageMetrics {
     uint64_t total_ns{0U};
     uint32_t last_ns{0U};
     uint32_t min_ns{0xFFFFFFFFU};
-    uint32_t max_ns{0U};         // Worst-Case Execution Time (WCET)
+    uint32_t max_ns{0U};         // Largest observed sample, not a proven WCET
     uint32_t max_jitter_ns{0U};  // Peak |sample[k] - sample[k-1]|
     std::array<uint32_t, kNumBuckets> buckets{};
 

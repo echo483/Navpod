@@ -10,7 +10,7 @@ CPUFLAGS := -mcpu=cortex-m7 -mthumb -mfpu=fpv5-d16 -mfloat-abi=hard
 CXXFLAGS := $(CPUFLAGS) -std=c++23 -O2 -g3 -fno-math-errno \
             -Wall -Wextra -Wpedantic -Werror -Wconversion -Wsign-conversion -Wshadow \
             -fno-exceptions -fno-rtti -fno-threadsafe-statics \
-            -ffunction-sections -fdata-sections \
+            -ffunction-sections -fdata-sections -MMD -MP \
             -I../.. -I.
 LDFLAGS  := $(CPUFLAGS) -T stm32h753.ld -Wl,--gc-sections -Wl,-Map=$(TARGET).map \
             -nostartfiles --specs=nano.specs --specs=nosys.specs -lm
@@ -22,10 +22,12 @@ OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS))
 
 all: $(TARGET).elf $(TARGET).bin size
 
+-include $(OBJS:.o=.d)
+
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/%.o: %.cpp stm32h753_regs.hpp board_h753.hpp | $(BUILD)
+$(BUILD)/%.o: %.cpp Makefile | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(TARGET).elf: $(OBJS) stm32h753.ld

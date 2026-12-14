@@ -175,6 +175,7 @@ struct TimRegs {
     volatile uint32_t PSC;   // 0x28
     volatile uint32_t ARR;   // 0x2C
 };
+static_assert(offsetof(TimRegs, CNT) == 0x24U);
 static_assert(offsetof(TimRegs, ARR) == 0x2CU);
 
 struct DmaRegs {
