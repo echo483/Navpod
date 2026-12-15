@@ -1,6 +1,6 @@
 # TIM2 + SPI1 DMA — bare-metal bench comparison
 
-NUCLEO-H753ZI / ISM330DHCX, 200 Hz. Reference: [08](08_spi1_dma_live.txt). Candidate: [09](09_tim2_live.txt), working tree based on `2711fa1`. Both captures include movement and report no incoming MAVLink frames. This tests acquisition and local processing, not loaded bidirectional HIL or attitude accuracy.
+NUCLEO-H753ZI / ISM330DHCX, 200 Hz. Reference: [08](08_spi1_dma_live.txt). Candidate: [09](09_tim2_live.txt), commit `2c07ed1`. Both captures include movement and report no incoming MAVLink frames. This tests acquisition and local processing, not loaded bidirectional HIL or attitude accuracy.
 
 | Reported metric (µs) | 08 | 09 |
 |---|---:|---:|
