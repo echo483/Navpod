@@ -5,6 +5,7 @@
 #include "core/ring_buffer.hpp"
 #include "core/spoof_detector.hpp"
 #include "drivers/ism330dhcx.hpp"
+#include "hal/bus.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -291,6 +292,24 @@ extern "C" void navpod_main() {
     uint32_t last_report = 0U;
     uint32_t sample_count = 0U;
 
+    // Probe I2C1 sensors (BMP388 baro @ 0x77, LIS3MDL mag @ 0x1C) before starting 200 Hz TIM2
+    I2c1Bus i2c1{};
+    const bool i2c_ok = i2c1.init();
+    uint8_t bmp_id = 0U;
+    uint8_t mag_id = 0U;
+    constexpr uint8_t kBmp388Addr     = 0x77U;
+    constexpr uint8_t kBmp388RegId    = 0x00U;  // CHIP_ID = 0x50 (80)
+    constexpr uint8_t kLis3mdlAddr    = 0x1CU;
+    constexpr uint8_t kLis3mdlRegId   = 0x0FU;  // WHO_AM_I = 0x3D (61)
+    const auto bmp_st = i2c1.write_read(kBmp388Addr, &kBmp388RegId, 1U, &bmp_id, 1U);
+    const auto mag_st = i2c1.write_read(kLis3mdlAddr, &kLis3mdlRegId, 1U, &mag_id, 1U);
+    if (i2c_ok && bmp_st == hal::BusStatus::Ok && bmp_id == 0x50U &&
+        mag_st == hal::BusStatus::Ok && mag_id == 0x3DU) {
+        send_statustext(6U, "NAVPOD: I2C1 OK - BMP388=0x50 LIS3MDL=0x3D");
+    } else {
+        send_statustext(4U, "NAVPOD: I2C1 PROBE MISMATCH - CHECK METRICS");
+    }
+
     tim2_start_200hz();
 
     while (true) {
@@ -464,6 +483,9 @@ extern "C" void navpod_main() {
             send_named_float(boot_ms, "ew_state",   static_cast<float>(static_cast<uint8_t>(spoof.state())));
             send_named_float(boot_ms, "spoof_us",   static_cast<float>(m_spoof.max_ns) * 1.0e-3f);
             send_named_float(boot_ms, "rx_frames",  static_cast<float>(rx_parser.stats().rx_frames));
+            send_named_float(boot_ms, "i2c_ok", static_cast<float>(i2c_ok ? 1U : 0U));
+            send_named_float(boot_ms, "bmp_id", static_cast<float>(bmp_id));
+            send_named_float(boot_ms, "mag_id", static_cast<float>(mag_id));
         }
     }
 }

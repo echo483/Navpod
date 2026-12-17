@@ -51,6 +51,7 @@ inline constexpr uint32_t kD3Ahb1Base = 0x58020000U;
 
 inline constexpr uint32_t kTim2Base        = kD2Apb1Base + 0x0000U;
 inline constexpr uint32_t kUsart3Base      = kD2Apb1Base + 0x4800U;
+inline constexpr uint32_t kI2c1Base        = kD2Apb1Base + 0x5400U;
 inline constexpr uint32_t kSpi1Base        = kD2Apb2Base + 0x3000U;
 inline constexpr uint32_t kDma1Base        = kD2Ahb1Base + 0x0000U;
 inline constexpr uint32_t kDma1Stream0Base = kDma1Base   + 0x0010U;
@@ -161,6 +162,22 @@ struct UsartRegs {
 };
 static_assert(offsetof(UsartRegs, TDR) == 0x28U);
 
+struct I2cRegs {
+    volatile uint32_t CR1;       // 0x00: Control 1 (PE enable, interrupts, filters)
+    volatile uint32_t CR2;       // 0x04: Control 2 (SADD, NBYTES, RD_WRN, START, AUTOEND)
+    volatile uint32_t OAR1;      // 0x08: Own address 1 (slave mode, unused)
+    volatile uint32_t OAR2;      // 0x0C: Own address 2 (slave mode, unused)
+    volatile uint32_t TIMINGR;   // 0x10: Clock timing (prescaler + SCL high/low ticks)
+    volatile uint32_t TIMEOUTR;  // 0x14: Hardware bus timeout (unused)
+    volatile uint32_t ISR;       // 0x18: Interrupt & Status (TXIS, RXNE, NACKF, STOPF, TC, BUSY)
+    volatile uint32_t ICR;       // 0x1C: Interrupt Clear (write 1 to clear flags)
+    volatile uint32_t PECR;      // 0x20: Packet Error Checking
+    volatile uint32_t RXDR;      // 0x24: Receive Data (reading pops received byte)
+    volatile uint32_t TXDR;      // 0x28: Transmit Data (writing shifts byte onto SDA)
+};
+static_assert(offsetof(I2cRegs, ISR)  == 0x18U);
+static_assert(offsetof(I2cRegs, TXDR) == 0x28U);
+
 struct TimRegs {
     volatile uint32_t CR1;   // 0x00
     volatile uint32_t CR2;   // 0x04
@@ -208,6 +225,7 @@ inline GpioRegs*          gpiod()        noexcept { return reinterpret_cast<Gpio
 inline GpioRegs*          gpioe()        noexcept { return reinterpret_cast<GpioRegs*>(kGpioEBase); }
 inline SpiRegs*           spi1()         noexcept { return reinterpret_cast<SpiRegs*>(kSpi1Base); }
 inline UsartRegs*         usart3()       noexcept { return reinterpret_cast<UsartRegs*>(kUsart3Base); }
+inline I2cRegs*           i2c1()         noexcept { return reinterpret_cast<I2cRegs*>(kI2c1Base); }
 inline TimRegs*           tim2()         noexcept { return reinterpret_cast<TimRegs*>(kTim2Base); }
 inline DmaRegs*           dma1()         noexcept { return reinterpret_cast<DmaRegs*>(kDma1Base); }
 inline DmaStreamRegs*     dma1_stream0() noexcept { return reinterpret_cast<DmaStreamRegs*>(kDma1Stream0Base); }
