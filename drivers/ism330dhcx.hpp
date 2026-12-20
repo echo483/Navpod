@@ -167,30 +167,14 @@ public:
         return hal::BusStatus::Ok;
     }
 
-    // Boot-time stationary gyro zero-rate bias estimator.
-    // Call `begin_gyro_cal()`, feed N stationary samples via `add_gyro_cal_sample()`, then `finish_gyro_cal()`.
-    void begin_gyro_cal() noexcept {
-        bias_ = GyroBias{};
-        cal_sum_gx_ = 0.0f;
-        cal_sum_gy_ = 0.0f;
-        cal_sum_gz_ = 0.0f;
-        cal_count_ = 0U;
-    }
+    // Boot only, before enabling DMA. Commit one verified FRD estimate, in rad/s.
+    void set_gyro_bias(GyroBias bias) noexcept { bias_ = bias; }
 
-    void add_gyro_cal_sample(const ImuSample& s) noexcept {
-        cal_sum_gx_ += s.gx;
-        cal_sum_gy_ += s.gy;
-        cal_sum_gz_ += s.gz;
-        ++cal_count_;
-    }
-
-    [[nodiscard]] bool finish_gyro_cal(uint32_t required) noexcept {
-        if (!required || cal_count_ < required) return false;
-        const float inv = 1.0f / static_cast<float>(cal_count_);
-        bias_.gx = cal_sum_gx_ * inv;
-        bias_.gy = cal_sum_gy_ * inv;
-        bias_.gz = cal_sum_gz_ * inv;
-        return true;
+    [[nodiscard]] hal::BusStatus data_ready(bool& ready) noexcept {
+        uint8_t status{};
+        const auto result = read_reg(kRegStatus, status);
+        ready = result == hal::BusStatus::Ok && (status & 0x03U) == 0x03U;  // GDA + XLDA
+        return result;
     }
 
     [[nodiscard]] GyroBias gyro_bias() const noexcept { return bias_; }
@@ -203,10 +187,6 @@ private:
 
     SpiDev& spi_;
     GyroBias bias_{};
-    float cal_sum_gx_{0.0f};
-    float cal_sum_gy_{0.0f};
-    float cal_sum_gz_{0.0f};
-    uint32_t cal_count_{0U};
 };
 
 }  // namespace navpod::drivers

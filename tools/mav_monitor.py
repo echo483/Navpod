@@ -112,6 +112,9 @@ class Monitor:
             issues.append("uart_err")
         if self.metrics.get("i2c_last", 0) != 0:  # absent on V3 and D1
             issues.append("i2c_last")
+        if "gc_check" in self.metrics and not (
+                math.isfinite(self.metrics["gc_check"]) and 0 <= self.metrics["gc_check"] <= 0.04):
+            issues.append("gc_check")
         if require_health or "sens_state" in self.metrics or "bmp_boot" in self.metrics:
             if self.metrics.get("sens_state") != 0x111:
                 issues.append("sens_state")

@@ -17,6 +17,9 @@ def window(raw, prefix=b""):
     parser.robust_parsing = True
     prior = parser.parse_buffer(prefix) or []
     print("Prior parser events:", sum(isinstance(m, mav.MAVLink_bad_data) for m in prior))
+    for m in prior:
+        if isinstance(m, mav.MAVLink_statustext_message):
+            print(f"[STM32 prior] {m.text}")
     carry = parser.buf_len()
     frames = parser.parse_buffer(raw) or []
     tail = parser.buf_len()
@@ -33,6 +36,10 @@ def window(raw, prefix=b""):
     return frames, data
 
 
+GYRO_KEYS = ("gc_bx", "gc_by", "gc_bz", "gc_check", "gc_rz", "gc_oldz",
+             "gc_peakz", "gc_ready", "gc_skip", "gc_retry")
+
+
 def describe(name, seconds, values):
     if len(values) < 2 or not all(map(math.isfinite, values)):
         raise ValueError(f"{name}: missing or invalid observations")
@@ -44,30 +51,56 @@ def describe(name, seconds, values):
 
 def summarize(frames):
     streams, metrics, reports = defaultdict(list), defaultdict(list), defaultdict(set)
+    gyro_at = {}
     attitude = []
     monitor = Monitor()
     for m in frames:
-        if isinstance(m, mav.MAVLink_highres_imu_message):
+        if isinstance(m, mav.MAVLink_statustext_message):
+            print(f"[STM32] {m.text}")
+        elif isinstance(m, mav.MAVLink_highres_imu_message):
             monitor.sensor(m)
             streams[m.fields_updated].append(m)
         elif isinstance(m, mav.MAVLink_named_value_float_message):
             key = m.name.rstrip("\x00")
+            if key in reports[m.time_boot_ms]:
+                raise ValueError(f"{key}: duplicate diagnostic in snapshot {m.time_boot_ms}")
             metrics[key].append((m.time_boot_ms, m.value))
             reports[m.time_boot_ms].add(key)
+            if key in GYRO_KEYS:
+                if m.time_boot_ms in gyro_at:
+                    raise ValueError(f"multiple gyro diagnostics in snapshot {m.time_boot_ms}")
+                gyro_at[m.time_boot_ms] = key
             monitor.metrics[key] = m.value
             monitor.end_us = max(monitor.end_us, 1000*m.time_boot_ms)
         elif isinstance(m, mav.MAVLink_attitude_message):
             attitude.append(m)
             monitor.end_us = max(monitor.end_us, 1000*m.time_boot_ms)
+    gyro = {key: metrics.pop(key) for key in GYRO_KEYS if key in metrics}
     if monitor.invalid or len(metrics) != 35 or len(reports) < 3:
-        raise ValueError("invalid samples or incomplete V3.2 telemetry")
-    if any(len(row) != 35 for row in list(reports.values())[1:-1]):
+        raise ValueError("invalid samples or incomplete V3.x telemetry")
+    expected = 35 + bool(gyro)
+    interior = list(reports.items())[1:-1]
+    if any(len(row) != expected for _, row in interior):
         raise ValueError("incomplete interior snapshot")
+    if gyro:
+        if (len(gyro) != len(GYRO_KEYS) or
+                any(ts not in gyro_at for ts, _ in interior) or
+                any(len({v for _, v in points}) != 1 or not math.isfinite(points[0][1])
+                    for points in gyro.values())):
+            raise ValueError("incomplete or changing V3.3 calibration diagnostics")
+        gyro_seq = sorted(gyro_at.items())
+        if any(t1 - t0 != 500 or (GYRO_KEYS.index(k1) - GYRO_KEYS.index(k0)) % len(GYRO_KEYS) != 1
+               for (t0, k0), (t1, k1) in pairwise(gyro_seq)):
+            raise ValueError("out-of-order or non-contiguous V3.3 calibration rotation")
     for key, points in metrics.items():
         if not all(math.isfinite(value) for _, value in points):
             raise ValueError(f"{key}: nonfinite steady-state metric")
         if any(b[0] - a[0] != 500 for a, b in pairwise(points)):
             raise ValueError(f"{key}: expected continuous 500 ms snapshots")
+    if gyro:
+        values = {key: points[0][1] for key, points in gyro.items()}
+        print("Accepted boot calibration (FRD deg/s): " + " ".join(
+            f"{key}={values[key]:.6g}" for key in GYRO_KEYS))
     print("Channel                 n          mean         SD           min           max   trend/min   resid SD")
     for name, mask in (("IMU", 63), ("mag", 448), ("baro", 4608)):
         samples = streams[mask]

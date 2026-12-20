@@ -1,5 +1,36 @@
 # NavPod sensor bench review
 
+## V3.3 gyro startup calibration — bench-validated stationary baseline
+
+**Decision:** Promoted as the V3.3 stationary acquisition + gyro-startup baseline (not a flight-ready navigation claim; no physical magnetic fusion, no watchdog yet). Cold-start yaw drift dropped from **+70.155°/min (+352.0° / 5 min)** in V3.2 to **−0.444°/min (~2.18° span / 5 min)** in V3.3, inside the proposed ≤5° / 5 min (≤1°/min) stationary bench budget.
+
+- **Firmware:** NUCLEO-H753ZI, 64 MHz HSI, `arm-none-eabi-g++` 14.2.1 `-O2`, zero heap, `.dma_buffer` in `RAM_D2` (`0x30000000`), local binary SHA-256 `ea3ea41a910033ea0a0af0bb561316e530df3bfa4f55474dcd94a8209dbd06de` (`text/data/bss = 34676/84/4576`).
+- **Startup gate (`core/gyro_calibration.hpp`):** Runs before TIM2/DMA/estimator start. Polls `STATUS_REG` (`0x1E`, `GDA|XLDA`) and drains the 12-byte BDU burst every ~5 ms (700 polls max per attempt): 50 settling drains (~250 ms), 400 fresh paired samples for Welford mean/variance fit (~2.0 s), and 200 disjoint fresh paired samples for holdout verification (~1.0 s).
+- **Acceptance gates:** Gravity norm in `[8.8, 10.8]` m/s², gyro magnitude ≤4°/s, per-sample deviation ≤1.0°/s (gyro) / 0.5 m/s² (accel), nonzero per-axis variance (frozen check), window SD ≤0.20°/s (gyro) / 0.08 m/s² (accel), holdout accel mean shift ≤0.05 m/s² (~0.3° tilt), holdout max gyro residual `gc_check` ≤0.04°/s. Bias commits only on pass; prior bias preserved on failure; 3 failures latch red/yellow LED + `gc_fail` (`1` transport, `2` not ready, `3` motion, `4` frozen, `5` unstable) until manual reset.
+- **Telemetry:** 36 `NAMED_VALUE_FLOAT` keys per 500 ms snapshot (35 fixed V3.2 metrics + 1 of 10 rotating `gc_*` diagnostics: `gc_bx`, `gc_by`, `gc_bz`, `gc_check`, `gc_rz`, `gc_oldz`, `gc_peakz`, `gc_ready`, `gc_skip`, `gc_retry`; rates in FRD °/s, full cycle every 5 s). Banner: `NAVPOD: CAL DONE - TIM2 200Hz SENSOR V3.3`.
+
+### V3.3 matched reset trials (30 s steady each)
+
+| Trial | `bmp_boot` | `gc_ready` | `gc_peakz` (°/s) | `gc_oldz` (°/s) | `gc_bz` (°/s) | `gc_check` (°/s) | Yaw slope (°/min) | Strict replay |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `v33-flash-01` | `33→33` | 0 | 0.805 | −0.637 | −0.638 | 0.0113 | +0.261 | `uart_err=1` (FE) |
+| `v33-cold-01` | `00→33` | 1 | 394.730 | −1.802 | −0.634 | 0.0137 | −0.026 | `uart_err=2` (FE) |
+| `v33-cold-02` | `00→33` | 1 | 395.780 | −1.817 | −0.638 | 0.0110 | +0.131 | `uart_err=2` (FE) |
+| `v33-cold-03` | `00→33` | 1 | 397.005 | −1.808 | −0.632 | 0.0055 | +0.017 | `uart_err=2` (FE) |
+| `v33-warm-01` | `33→33` | 0 | 0.735 | −0.635 | −0.636 | 0.0145 | +0.255 | **PASS** |
+| `v33-warm-02` | `33→33` | 0 | 0.770 | −0.626 | −0.627 | 0.0036 | −0.333 | **PASS** |
+| `v33-warm-03` | `33→33` | 0 | 0.770 | −0.629 | −0.629 | 0.0270 | −0.086 | **PASS** |
+
+Every cold boot showed `gc_ready=1` (poll 0 not ready) and a `~395–397°/s` Z-axis startup transient in the discarded window, shifting the unfiltered 400-poll shadow average `gc_oldz` by `−1.17°/s` (`≈ −70°/min`, directly explaining V3.2's cold-start yaw drift). All trials had `gc_skip=0`, `gc_retry=0`, all 10 `gc_*` keys constant in exact rotation order, and `sens_state=0x111`.
+
+### V3.3 5-minute cold still baseline (`v33-stationary-01`)
+
+Cold power-on (`bmp_boot=0x003300`), 4 s attach + 300 s steady (`ms=20500..321500`, 53,868 complete frames, `bad_data=0`, `seq_gaps=0`, `invalid_samples=0`; steady SHA-256 `9ba759ba1020c3c88bcb7d1f410d12ca14f80d221559c6ae92a68adde3dffe77`, local `build/v33-stationary-01-{attach,steady,aligned}.raw`).
+
+- **Calibration:** `gc_bx=+0.174°/s`, `gc_by=+0.409°/s`, `gc_bz=-0.638°/s`, `gc_check=0.0194°/s`, `gc_rz=-0.0138°/s`, `gc_oldz=-1.810°/s`, `gc_peakz=396.935°/s`, `gc_ready=1`, `gc_skip=0`, `gc_retry=0`.
+- **Drift vs V3.2:** Mean corrected `gyro_z = −0.000141 rad/s` (SD `0.001116`, vs V3.2 `+0.02036 rad/s` — **144× reduction**). Unwrapped yaw OLS slope **`−0.444°/min`** (resid SD `0.020°`, min `−2.267°` to max `−0.089°`, ~2.18° span over 5 min vs V3.2's `+352.001°`). Roll `−0.840°` (SD `0.0057°`), pitch `+1.123°` (SD `0.0058°`).
+- **Timing & integrity:** `sens_state=0x111` (602/602), IMU `20.000 Hz` (6,022), mag `39.972 Hz` (12,035), baro `24.925 Hz` (7,506). `tim_dr_us=99 µs`, `dr_avg_us=25.19 µs`, `dr_wcet_us=32.27 µs`, `sens_max=1,223 µs`, `ring_hwm=1`, zero late/skip/DMA/SPI/I²C/ring errors. Strict replay failed **only** on the documented cold-boot MCU RX FE (`uart_err=2`, `uart_flags=2`, constant across all 602 reports).
+
 ## V3.2 stationary baseline — acquisition works, yaw is unreliable
 
 **Decision:** Keep this as a measured acquisition baseline, not a navigation release. The three sensor streams met their timing and freshness checks. Strict replay failed on the existing MCU UART framing counter. Independently, gyro-only yaw moved almost a full turn on the stationary bench. Fresh data can still be biased.

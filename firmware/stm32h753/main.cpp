@@ -4,6 +4,7 @@
 #include <optional>
 #include "core/mavlink_messages.hpp"
 #include "core/metrics.hpp"
+#include "core/gyro_calibration.hpp"
 #include "core/ring_buffer.hpp"
 #include "core/spoof_detector.hpp"
 #include "drivers/ism330dhcx.hpp"
@@ -131,7 +132,7 @@ void send_sensor(const mav::HighresUpdate& update) noexcept {
 // original report timestamp and leave UART capacity for sensor and command traffic.
 struct MetricReport {
     struct Entry { const char* name; float value; };
-    static constexpr unsigned kCapacity = 35;
+    static constexpr unsigned kCapacity = 36;
     // Alternate 10/15 ms spacing. Finish with margin before the next snapshot.
     static_assert((kCapacity * 5U + 1U) / 2U < 100U);
     Entry entries[kCapacity]{};
@@ -286,21 +287,43 @@ extern "C" void navpod_main() {
 
     led_red(false);
     led_yellow(true);
-    send_statustext(6U, "NAVPOD: ISM330DHCX OK (0x6B) - CAL GYRO 2S");
+    send_statustext(6U, "NAVPOD: HOLD STILL - GYRO FIT + CHECK");
 
-    // 2. Stationary gyro-bias calibration (400 samples @ 5 ms = 2.0 s)
-    constexpr uint32_t kCalibrationSamples = 400;
+    // No TIM2, DMA or estimator input until a separate window validates bias.
+    gyro_cal::Report cal{};
+    uint32_t retries = 0;
     for (;;) {
-        g_imu.begin_gyro_cal();
-        for (uint32_t i = 0; i < kCalibrationSamples; ++i) {
-            ImuSample s{};
-            const auto us = static_cast<uint64_t>(i + 1U) * kImuPeriodUs;
-            if (g_imu.read_sample(us, s) == hal::BusStatus::Ok) g_imu.add_gyro_cal_sample(s);
-            delay_ms(5U);
+        cal = gyro_cal::run(g_imu, delay_us);
+        if (cal.result == gyro_cal::Result::Ok) break;
+        led_red(true);
+        send_named_float(0, "gc_fail", static_cast<float>(cal.result));
+        if (++retries == 3U) {
+            for (;;) {
+                send_statustext(3U, "NAVPOD: GYRO CAL FAILED - HOLD STILL AND RESET");
+                send_named_float(0, "gc_fail", static_cast<float>(cal.result));
+                led_yellow_toggle();
+                delay_ms(1000U);
+            }
         }
-        if (g_imu.finish_gyro_cal(kCalibrationSamples)) break;
-        send_statustext(4U, "NAVPOD: INCOMPLETE GYRO CAL - RETRY");
+        send_statustext(4U, "NAVPOD: GYRO CAL REJECTED - RETRY");
+        delay_ms(500U);
     }
+    led_red(false);
+    const auto bias = g_imu.gyro_bias();
+    // One rotating boot diagnostic per snapshot; rates in FRD deg/s.
+    const MetricReport::Entry calibration[] = {
+        {"gc_bx", bias.gx / gyro_cal::kRad},
+        {"gc_by", bias.gy / gyro_cal::kRad},
+        {"gc_bz", bias.gz / gyro_cal::kRad},
+        {"gc_check", cal.max_residual / gyro_cal::kRad},
+        {"gc_rz", cal.residual_z / gyro_cal::kRad},
+        {"gc_oldz", cal.shadow_z / gyro_cal::kRad},
+        {"gc_peakz", cal.peak_start_z / gyro_cal::kRad},
+        {"gc_ready", static_cast<float>(cal.first_ready)},
+        {"gc_skip", static_cast<float>(cal.skipped)},
+        {"gc_retry", static_cast<float>(retries)},
+    };
+    unsigned cal_index = 0;
     led_yellow(false);
     led_green(true);
 
@@ -313,7 +336,7 @@ extern "C" void navpod_main() {
         send_statustext(3U, "NAVPOD: DMA NOT IDLE - RETRY");
         delay_ms(500U);
     }
-    send_statustext(6U, "NAVPOD: CAL DONE - TIM2 200Hz SENSOR V3.2");
+    send_statustext(6U, "NAVPOD: CAL DONE - TIM2 200Hz SENSOR V3.3");
 
     // 3. Foreground owns the parser and estimator; interrupts only publish inputs.
     DeadReckoning dr;
@@ -554,6 +577,7 @@ extern "C" void navpod_main() {
             send_heartbeat();
             const auto report_us = timer_now_us();
             metrics.snapshot(boot_ms, {
+                calibration[cal_index],
                 {"sens_state", static_cast<float>(health.diagnostic(report_us))},
                 {"bmp_boot", static_cast<float>(bmp_boot)},
                 {"spi_avg_us", static_cast<float>(m_spi.mean_ns()) * 1.0e-3f},
@@ -591,6 +615,7 @@ extern "C" void navpod_main() {
                 {"sens_max", static_cast<float>(sensor_max_us)},
                 {"i2c_last", static_cast<float>(sensors.last_error())},
             });
+            if (++cal_index == std::size(calibration)) cal_index = 0;
         }
     }
 }
