@@ -1,14 +1,16 @@
 # NavPod | Embedded sensor processing and hardware-in-the-loop testing
 
-NavPod reads a physical six-axis IMU at 200 Hz on an STM32H753 and exchanges MAVLink telemetry with ArduPilot running in simulation. The bench question: **Can a bare-metal C++ loop service incoming serial traffic and still finish each IMU update within 5 ms?**
+NavPod runs a 200 Hz inertial estimator on an STM32H753. SPI DMA supplies the IMU; a foreground loop reads a BMP388 barometer and LIS3MDL magnetometer over I²C. The engineering question is whether those slower sensors and MAVLink traffic can coexist with the **5 ms IMU deadline**.
 
-Across two 90-second attitude-telemetry tests, the board’s receive counter matched all 3,597 frames sent. In those runs the maximum observed time from timer release to estimator completion remained **93 µs**, with no reported late completions or queue overruns. [Test method and results](docs/bringup/11_hil_telemetry.md) · [Logic analyzer capture](docs/bringup/12_spi1_dma_24mhz.sr) · [Firmware](firmware/stm32h753/main.cpp)
+**V3.2 stationary bench:** 53,257 complete MAVLink frames in five minutes, no sequence gaps in the measured window and 98 µs maximum observed release-to-estimator latency. All three sensors stayed fresh in the measured windows after three cold and three warm starts. Two limitations matter: the MCU reported cold-start RX framing errors and gyro-only yaw drifted about 70°/min after cold startup. [Measurements, methods and open issues](docs/bringup/sensor-review.md).
 
-**Scope:** The STM32, IMU and serial link are physical. The autopilot and navigation inputs for the separate failover experiment are simulated. These tests measure bench performance, not flight accuracy or physical GPS-denied navigation.
+**Earlier IMU-only firmware:** Across two 90-second attitude-telemetry tests, the board’s receive counter matched all 3,597 frames sent. In those runs the maximum observed time from timer release to estimator completion remained **93 µs**, with no reported late completions or queue overruns. [Test method and results](docs/bringup/11_hil_telemetry.md) · [Logic analyzer capture](docs/bringup/12_spi1_dma_24mhz.sr) · [Firmware](firmware/stm32h753/main.cpp)
+
+**Scope:** The board, three sensors and serial link are physical. The autopilot and navigation inputs for the separate failover experiment are simulated. These tests measure bench performance, not flight accuracy or physical GPS-denied navigation.
 
 **Design:** C++23 without dynamic allocation, single-producer/single-consumer queues between interrupts and the foreground loop, and non-cacheable DMA buffers in D2 SRAM. A bounded UART receive budget lets the foreground loop revisit the IMU queue even when traffic continues.
 
-## System Architecture
+## System architecture — IMU and simulated autopilot path
 
 ```text
   +---------------------------+        SPI1 (2 MHz, Mode 3, PA5/PA6/PB5/PD14)
@@ -35,7 +37,7 @@ Across two 90-second attitude-telemetry tests, the board’s receive counter mat
 
 ---
 
-## Bench measurements
+## Earlier IMU-only bench measurements
 
 | Measurement | Result | Interpretation |
 |---|---:|---|
@@ -91,8 +93,10 @@ Every hardware milestone is logged under [`docs/bringup/`](docs/bringup/):
 
 ## Host Unit Tests & Microbenchmarks
 
-Host `core/` and `drivers/` compile with **ASan + UBSan** (`-O2`, 6/6 tests passing):
+Host `core/` and `drivers/` compile with **ASan + UBSan** on the host:
 - `ring_buffer`, `spoof_detector` (including `NaN` rejection and `flow_timeout_us` staleness), `dead_reckoning`, `mavlink_v2` (CRC-16/MCRF4XX verified against `pymavlink`), `metrics`, `ism330dhcx` (mock `SpiBus`).
+
+- `sensors` checks both I2C drivers, including synthetic trim compared against Bosch BMP3 SensorAPI v2.0.6, failed transactions and stale slots. `sensor_wire` uses `.venv/bin/python` (pyserial and pymavlink) when present at configure time to check the actual C++ encoder and monitor, including damaged input.
 
 Host microbenchmarks use `bench/bench_core.cpp` with Google Benchmark when available. Compare results on the same host; they do not predict Cortex-M7 timing.
 
@@ -111,9 +115,32 @@ Host microbenchmarks use `bench/bench_core.cpp` with Google Benchmark when avail
 
 ---
 
+## V3.2 — physical sensor bench
+
+**Wiring:** PB8 SCL (CN7-2), PB9 SDA (CN7-4), common ground and 3.3 V. For this LIS3MDL breakout in I²C mode, leave the 3.3 V address jumper open and tie DO/AD1 to GND. Do not use that strap for SPI output. [Why the onboard 10 kΩ pull-down was not enough](docs/bringup/sensor-review.md#doad1-grounded--first-successful-d1-capture).
+
+I2C1 targets 100 kHz; an earlier trace measured approximately 104.9 kHz. `drivers/bmp388.hpp` (0x77) reads 21 trim bytes once and compensates pressure using the temperature from the same burst. `drivers/lis3mdl.hpp` (0x1C) enables continuous conversion, ±4 G and block data update. Both check data-ready before reading. Only fresh results reach UART. Relative baro height now feeds the estimator; magnetic yaw is disabled pending calibration.
+
+```text
+TIM2 → SPI1 DMA → IMU ring → foreground DR (200 Hz) → IMU telemetry (20 Hz)
+                                ↓ after DR, by IMU release time
+5 ms slots repeating:   BMP poll | free | LIS poll | free
+                          25 Hz             40 Hz    (sensor ODRs)
+```
+
+`core/sensor_schedule.hpp` skips slots starting ≥1.5 ms late. A status read and a six-byte burst have separate 0.9 and 1.4 ms budgets, plus GPIO recovery on timeout. These are not measured worst cases. An init error disables only that device until reboot; a runtime fault drops the reading and retries next slot. A stuck shared bus can affect both devices. `bmp_init` and `mag_init` use `hal::BusStatus` (0 = OK). Watch `bmp_n` / `mag_n` advance, not just `sens_err`: a silent sensor may never report ready. `sens_max` measures the slow slot through enqueue in µs, outside legacy `e2e_max_us`. `tim_dr_us` measures IMU release to DR completion, including waiting behind prior work.
+
+`HIGHRES_IMU` carries independent updates. Read `fields_updated`: 0x003f = FRD acceleration and gyro, 0x01c0 = uncalibrated chip-axis gauss, 0x1200 = hPa and °C. Other fields are NaN. IMU timestamps mark TIM2 release; I2C timestamps mark host MCU read completion, not physical conversion time. See [bench review and acceptance checks](docs/bringup/sensor-review.md) for calibration requirements and the before/after distinction. The 115200 8N1 link has a nominal payload capacity of 11.52 kB/s per direction. Event traffic shares the same TX queue.
+
+`sens_state` reports independent freshness and sticky deadline misses. `bmp_boot` records initial/final power settings and error flags. An ACK alone did not catch a stalled pressure stream in V3.1. The new driver verifies sleep and the final configuration before scheduling starts.
+
 ## Build, Flash & Run
 
 ```bash
+# Python 3.10+; configure before CMake so the optional wire test is registered
+python3 -m venv .venv
+.venv/bin/python -m pip install pyserial==3.5 pymavlink==2.4.50
+
 # 1. Host tests (ASan + UBSan) and microbenchmarks
 cmake -S . -B build -G Ninja
 cmake --build build
@@ -121,7 +148,7 @@ ctest --test-dir build --output-on-failure
 ./build/bench_core
 
 # 2. Bare-metal STM32H753 firmware + zero-heap verification
-make -C firmware/stm32h753 clean all size
+make -C firmware/stm32h753 all
 # Inspect the demangled symbol table. A successful check prints no allocator matches.
 arm-none-eabi-nm -C firmware/stm32h753/build/navpod_h753.elf > build/navpod-symbols.txt &&
   awk '/ (malloc|free|calloc|realloc|_malloc_r|_free_r|operator new|operator delete)([( ]|$)/ {print; found=1} END {exit found}' build/navpod-symbols.txt
@@ -130,7 +157,7 @@ arm-none-eabi-nm -C firmware/stm32h753/build/navpod_h753.elf > build/navpod-symb
 make -C firmware/stm32h753 flash
 
 # 4. Monitor live telemetry (MAVLink v2 @ 115200); live tools need: pip install pyserial pymavlink
-python3 -u tools/mav_monitor.py --port /dev/ttyACM0 --baud 115200 --duration 15
+.venv/bin/python -u tools/mav_monitor.py --port /dev/ttyACM0 --duration 30 --require-health --capture build/after.raw
 ```
 
 ---
@@ -140,9 +167,10 @@ python3 -u tools/mav_monitor.py --port /dev/ttyACM0 --baud 115200 --duration 15
 - The core runs from the 64 MHz HSI oscillator. The PLL and an external reference are not configured. SPI and TIM2 both measured about 0.41% fast against the analyzer clock; neither clock is calibrated.
 - TIM2 starts each IMU read. The sensor runs at its own 416 Hz output rate and its data-ready pin is unused, so sample age within each read is not measured.
 - No independent watchdog yet.
-- One physical sensor. Autopilot, GPS and optical-flow inputs are simulated.
+- Cold boots showed MCU RX framing errors. No growth during the measured steady windows; strict validation still fails on those boots. See the [reset comparison](docs/bringup/sensor-review.md#reset-results).
+- No absolute height or calibrated magnetic heading. Autopilot, GPS and optical-flow inputs are simulated.
 - Timing maxima are observed values from bench runs, not a worst-case analysis.
 
 ## Next on the bench
 
-Characterize the physical optical-flow/range module, barometer and magnetometer separately before integrating them. Revisit scheduling only if the additional workloads justify it.
+Compare cold and warm gyro bias acquisition, test watchdog recovery under controlled stalls, then characterize mounting and known motion before adding fusion.

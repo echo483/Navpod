@@ -184,13 +184,13 @@ public:
         ++cal_count_;
     }
 
-    void finish_gyro_cal() noexcept {
-        if (cal_count_ > 0U) {
-            const float inv = 1.0f / static_cast<float>(cal_count_);
-            bias_.gx = cal_sum_gx_ * inv;
-            bias_.gy = cal_sum_gy_ * inv;
-            bias_.gz = cal_sum_gz_ * inv;
-        }
+    [[nodiscard]] bool finish_gyro_cal(uint32_t required) noexcept {
+        if (!required || cal_count_ < required) return false;
+        const float inv = 1.0f / static_cast<float>(cal_count_);
+        bias_.gx = cal_sum_gx_ * inv;
+        bias_.gy = cal_sum_gy_ * inv;
+        bias_.gz = cal_sum_gz_ * inv;
+        return true;
     }
 
     [[nodiscard]] GyroBias gyro_bias() const noexcept { return bias_; }

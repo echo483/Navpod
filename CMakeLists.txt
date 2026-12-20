@@ -12,6 +12,7 @@ target_include_directories(navpod_core INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
 
 function(navpod_apply_warnings target)
     target_compile_options(${target} PRIVATE
+        -UNDEBUG  # these tests use assert(), including Release builds
         -Wall -Wextra -Wpedantic -Werror
         -Wconversion -Wsign-conversion -Wshadow
         -fno-exceptions -fno-rtti
@@ -53,6 +54,19 @@ add_executable(test_ism330dhcx tests/test_ism330dhcx.cpp)
 target_link_libraries(test_ism330dhcx PRIVATE navpod_core)
 navpod_apply_warnings(test_ism330dhcx)
 add_test(NAME ism330dhcx COMMAND test_ism330dhcx)
+
+add_executable(test_sensors tests/test_sensors.cpp)
+target_link_libraries(test_sensors PRIVATE navpod_core)
+navpod_apply_warnings(test_sensors)
+add_test(NAME sensors COMMAND test_sensors)
+
+# Keep the C++ suite usable without the optional serial-monitor environment.
+set(NAVPOD_MONITOR_PYTHON "${CMAKE_SOURCE_DIR}/.venv/bin/python" CACHE FILEPATH
+    "Python interpreter with pymavlink and pyserial")
+if(EXISTS "${NAVPOD_MONITOR_PYTHON}")
+    add_test(NAME sensor_wire COMMAND "${NAVPOD_MONITOR_PYTHON}"
+        "${CMAKE_SOURCE_DIR}/tests/test_sensor_wire.py" $<TARGET_FILE:test_sensors>)
+endif()
 
 # Optional microbenchmark target (uses Google Benchmark when libbenchmark-dev is installed)
 find_package(benchmark QUIET)

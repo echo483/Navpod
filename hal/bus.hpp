@@ -12,6 +12,8 @@ enum class BusStatus : uint8_t {
     Nack = 2U,
     BadDeviceId = 3U,
     InvalidArg = 4U,
+    ConfigMismatch = 5U,
+    DeviceError = 6U,
 };
 
 // Zero-vtable C++23 bus concepts.

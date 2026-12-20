@@ -117,7 +117,9 @@ void test_scaling_bias_cal_and_90deg_bench_tilt() {
         assert(imu.read_sample(static_cast<uint64_t>(i + 1U) * 5000U, s) == BusStatus::Ok);
         imu.add_gyro_cal_sample(s);
     }
-    imu.finish_gyro_cal();
+    assert(!imu.finish_gyro_cal(201U));
+    assert(imu.gyro_bias().gx == 0.0f);
+    assert(imu.finish_gyro_cal(200U));
 
     // Post-calibration stationary reading: gyro ~ 0, accel FRD = (0, 0, -9.806)
     assert(imu.read_sample(2'000'000U, s) == BusStatus::Ok);

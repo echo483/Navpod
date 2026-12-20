@@ -1,11 +1,17 @@
 #include "board_h753.hpp"
 #include "core/dead_reckoning.hpp"
+#include "core/bench_sensors.hpp"
+#include <optional>
 #include "core/mavlink_messages.hpp"
 #include "core/metrics.hpp"
 #include "core/ring_buffer.hpp"
 #include "core/spoof_detector.hpp"
 #include "drivers/ism330dhcx.hpp"
 #include "hal/bus.hpp"
+#include "core/sensor_schedule.hpp"
+#include "core/sensor_health.hpp"
+#include "drivers/bmp388.hpp"
+#include "drivers/lis3mdl.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -42,6 +48,11 @@ volatile uint32_t g_tim2_kick_cycles = 0U;
 volatile uint32_t g_spi_errors = 0U;
 volatile uint32_t g_dma_errors = 0U;
 volatile uint32_t g_uart_rx_errors = 0U;
+volatile uint32_t g_uart_error_flags = 0U;
+
+// No assumed mounting rotation or iron calibration. Populate only after a
+// mounted-pod calibration; raw chip-axis telemetry remains independent.
+constexpr std::optional<MagCalibration> kMagCalibration = std::nullopt;
 
 // Foreground only, interrupts enabled. Retry if TIM2 rolled while reading
 // the 64-bit epoch or if its update is still pending. CNT advances in WFI.
@@ -87,10 +98,11 @@ inline void send_heartbeat() noexcept {
     }
 }
 
-inline void send_statustext(uint8_t severity, const char* text) noexcept {
+template <std::size_t N>
+inline void send_statustext(uint8_t severity, const char (&text)[N]) noexcept {
     uint8_t payload[54]{};
     payload[0] = severity;
-    for (std::size_t i = 0U; i < 50U && text[i] != '\0'; ++i) {
+    for (std::size_t i = 0U; i < N && i < 50U && text[i] != '\0'; ++i) {
         payload[1U + i] = static_cast<uint8_t>(text[i]);
     }
     const std::size_t n = mav::encode_frame(
@@ -108,6 +120,40 @@ inline void send_named_float(uint32_t boot_ms, const char* name, float value) no
         usart3_write_async(g_tx_buf, n);
     }
 }
+
+void send_sensor(const mav::HighresUpdate& update) noexcept {
+    const auto n = mav::encode_highres(g_tx_buf, sizeof(g_tx_buf), g_mav_seq++, 1U, 191U,
+                                       update, &g_tx_stats);
+    if (n) usart3_write_async(g_tx_buf, n);
+}
+
+// Snapshot at 2 Hz, then enqueue one metric every 10–15 ms nominally. Preserve the
+// original report timestamp and leave UART capacity for sensor and command traffic.
+struct MetricReport {
+    struct Entry { const char* name; float value; };
+    static constexpr unsigned kCapacity = 35;
+    // Alternate 10/15 ms spacing. Finish with margin before the next snapshot.
+    static_assert((kCapacity * 5U + 1U) / 2U < 100U);
+    Entry entries[kCapacity]{};
+    unsigned next{kCapacity};
+    uint32_t stamp{}, last_tick{};
+
+    // Array extent is deduced from the actual list. Adding a diagnostic must
+    // never silently drop a counter or exceed the 500 ms pacing window.
+    template <std::size_t N>
+    void snapshot(uint32_t ms, const Entry (&values)[N]) noexcept {
+        static_assert(N == kCapacity);
+        for (unsigned i = 0; i < N; ++i) entries[i] = values[i];
+        stamp = ms;
+        next = 0;
+    }
+    void service(uint32_t tick) noexcept {
+        if (next == kCapacity || tick - last_tick < 2U + (next & 1U)) return;
+        last_tick = tick;
+        const auto& e = entries[next++];
+        send_named_float(stamp, e.name, e.value);
+    }
+};
 
 inline void send_ekf_source_set(uint8_t src_1_to_3, uint8_t confirmation = 0U) noexcept {
     const std::size_t n = mav::encode_set_ekf_source_set(
@@ -182,7 +228,9 @@ extern "C" void USART3_IRQHandler() {
     auto* u = navpod::stm32h7::usart3();
     const uint32_t isr = u->ISR;
     if ((isr & 0x0FU) != 0U) {  // PE | FE | NE | ORE
-        u->ICR = 0x0FU;
+        const uint32_t errors = isr & 0x0FU;
+        g_uart_error_flags = g_uart_error_flags | errors;
+        u->ICR = errors;
         g_uart_rx_errors = g_uart_rx_errors + 1U;
     }
     while ((u->ISR & (1U << 5U)) != 0U) {  // RXNE / RXFNE
@@ -241,15 +289,18 @@ extern "C" void navpod_main() {
     send_statustext(6U, "NAVPOD: ISM330DHCX OK (0x6B) - CAL GYRO 2S");
 
     // 2. Stationary gyro-bias calibration (400 samples @ 5 ms = 2.0 s)
-    g_imu.begin_gyro_cal();
-    for (uint32_t i = 0U; i < 400U; ++i) {
-        ImuSample s{};
-        if (g_imu.read_sample(static_cast<uint64_t>(i + 1U) * kImuPeriodUs, s) == hal::BusStatus::Ok) {
-            g_imu.add_gyro_cal_sample(s);
+    constexpr uint32_t kCalibrationSamples = 400;
+    for (;;) {
+        g_imu.begin_gyro_cal();
+        for (uint32_t i = 0; i < kCalibrationSamples; ++i) {
+            ImuSample s{};
+            const auto us = static_cast<uint64_t>(i + 1U) * kImuPeriodUs;
+            if (g_imu.read_sample(us, s) == hal::BusStatus::Ok) g_imu.add_gyro_cal_sample(s);
+            delay_ms(5U);
         }
-        delay_ms(5U);
+        if (g_imu.finish_gyro_cal(kCalibrationSamples)) break;
+        send_statustext(4U, "NAVPOD: INCOMPLETE GYRO CAL - RETRY");
     }
-    g_imu.finish_gyro_cal();
     led_yellow(false);
     led_green(true);
 
@@ -262,10 +313,13 @@ extern "C" void navpod_main() {
         send_statustext(3U, "NAVPOD: DMA NOT IDLE - RETRY");
         delay_ms(500U);
     }
-    send_statustext(6U, "NAVPOD: CAL DONE - TIM2 200Hz SPI1-DMA TIMING V2");
+    send_statustext(6U, "NAVPOD: CAL DONE - TIM2 200Hz SENSOR V3.2");
 
     // 3. Foreground owns the parser and estimator; interrupts only publish inputs.
     DeadReckoning dr;
+    RelativeHeight height;
+    BaroSample baro{};
+    uint32_t mag_updates{}, skipped_slots{};
     SpoofDetector spoof;
     mav::Parser rx_parser;
     mav::Frame rx_frame{};
@@ -292,23 +346,19 @@ extern "C" void navpod_main() {
     uint32_t last_report = 0U;
     uint32_t sample_count = 0U;
 
-    // Probe I2C1 sensors (BMP388 baro @ 0x77, LIS3MDL mag @ 0x1C) before starting 200 Hz TIM2
     I2c1Bus i2c1{};
-    const bool i2c_ok = i2c1.init();
-    uint8_t bmp_id = 0U;
-    uint8_t mag_id = 0U;
-    constexpr uint8_t kBmp388Addr     = 0x77U;
-    constexpr uint8_t kBmp388RegId    = 0x00U;  // CHIP_ID = 0x50 (80)
-    constexpr uint8_t kLis3mdlAddr    = 0x1CU;
-    constexpr uint8_t kLis3mdlRegId   = 0x0FU;  // WHO_AM_I = 0x3D (61)
-    const auto bmp_st = i2c1.write_read(kBmp388Addr, &kBmp388RegId, 1U, &bmp_id, 1U);
-    const auto mag_st = i2c1.write_read(kLis3mdlAddr, &kLis3mdlRegId, 1U, &mag_id, 1U);
-    if (i2c_ok && bmp_st == hal::BusStatus::Ok && bmp_id == 0x50U &&
-        mag_st == hal::BusStatus::Ok && mag_id == 0x3DU) {
-        send_statustext(6U, "NAVPOD: I2C1 OK - BMP388=0x50 LIS3MDL=0x3D");
-    } else {
-        send_statustext(4U, "NAVPOD: I2C1 PROBE MISMATCH - CHECK METRICS");
-    }
+    const bool bus_clear = i2c1.init();
+    drivers::RegisterBusMonitor sensors(i2c1);
+    drivers::Bmp388 bmp(sensors);
+    drivers::Lis3mdl mag(sensors);
+    const auto bmp_init = bmp.init(delay_us);
+    const auto boot = bmp.boot_info();
+    const uint32_t bmp_boot = (uint32_t{boot.initial_power} << 16) |
+                              (uint32_t{boot.final_power} << 8) | boot.errors;
+    const auto mag_init = mag.init();
+    uint32_t bmp_count{}, mag_count{}, sensor_errors{}, sensor_max_us{};
+    SensorWatches health(bmp_init == hal::BusStatus::Ok, mag_init == hal::BusStatus::Ok);
+    MetricReport metrics{};
 
     tim2_start_200hz();
 
@@ -405,12 +455,14 @@ extern "C" void navpod_main() {
         // A failed acquisition produces no packet. Still service the 2 Hz report.
         const uint32_t tick = g_isr_ticks;
         const uint32_t boot_ms = tick * (kImuPeriodUs / 1000U);
+        metrics.service(tick);
         // Avoid starting a telemetry burst in the middle of a healthy DMA transfer.
         // After one extra period, report even if every transfer is stalling.
         const auto age = tick - last_report;
         const bool report = age > 100U || (age == 100U && !g_spi1.dma_busy());
         TimedImuPacket pkt{};
-        if (g_imu_ring.pop(pkt)) {
+        if (g_imu_ring.pop(pkt) && DeadReckoning::is_finite_imu(pkt.sample) &&
+            health.imu.accept(pkt.sample.timestamp_us, timer_now_us())) {
             const uint32_t e2e_c0 = dwt_cycles();
             m_spi.record_ns(cycles_to_ns(pkt.spi_bus_cycles));
             m_isr.record_ns(cycles_to_ns(pkt.isr_cpu_cycles));
@@ -442,6 +494,45 @@ extern "C" void navpod_main() {
                 }
             }
             m_e2e.record_ns(cycles_to_ns(dwt_cycles() - e2e_c0));
+
+            // Preserve the legacy timing bracket. Slow sensors never run in an ISR.
+            if (sample_count % 10U == 0U) send_sensor(mav::HighresUpdate::imu(pkt.sample));
+            const auto start_us = timer_now_us();
+            const auto slot = sensor_slot(pkt.sample.timestamp_us, start_us);
+            if (slot == SensorSlot::Missed) ++skipped_slots;
+            auto result = drivers::Poll::Idle;
+            if (slot == SensorSlot::Baro && bmp_init == hal::BusStatus::Ok) {
+                drivers::PressureReading p{};
+                result = bmp.poll(p);
+                if (result == drivers::Poll::Fresh) {
+                    const auto us = timer_now_us();
+                    if (health.baro.accept(us, us)) {
+                        ++bmp_count;
+                        if (height.update(us, p.pressure_pa, p.temp_c, baro)) dr.update_baro(baro);
+                        send_sensor(mav::HighresUpdate::baro(us, p.pressure_pa, p.temp_c));
+                    }
+                }
+            } else if (slot == SensorSlot::Mag && mag_init == hal::BusStatus::Ok) {
+                drivers::MagneticReading v{};
+                result = mag.poll(v);
+                if (result == drivers::Poll::Fresh) {
+                    const auto us = timer_now_us();
+                    if (health.mag.accept(us, us)) {
+                        ++mag_count;
+                        MagSample field{};
+                        if (kMagCalibration && kMagCalibration->apply(us, v.x_ut, v.y_ut, v.z_ut, field)) {
+                            dr.update_mag(field);
+                            ++mag_updates;
+                        }
+                        send_sensor(mav::HighresUpdate::mag(us, v.x_ut, v.y_ut, v.z_ut));
+                    }
+                }
+            }
+            if (result == drivers::Poll::Fault || result == drivers::Poll::Invalid) ++sensor_errors;
+            if (slot == SensorSlot::Baro || slot == SensorSlot::Mag) {
+                const auto elapsed = static_cast<uint32_t>(timer_now_us() - start_us);
+                if (elapsed > sensor_max_us) sensor_max_us = elapsed;
+            }
         } else if (!report) {
             asm volatile("cpsid i" ::: "memory");
             if (g_imu_ring.empty() && g_uart_rx_ring.empty()) {
@@ -461,31 +552,45 @@ extern "C" void navpod_main() {
                 send_ekf_source_set(desired_src, cmd_confirm);
             }
             send_heartbeat();
-            send_named_float(boot_ms, "spi_avg_us", static_cast<float>(m_spi.mean_ns()) * 1.0e-3f);
-            send_named_float(boot_ms, "isr_avg_us", static_cast<float>(m_isr.mean_ns()) * 1.0e-3f);
-            send_named_float(boot_ms, "isr_max_us", static_cast<float>(m_isr.max_ns) * 1.0e-3f);
-            send_named_float(boot_ms, "dr_avg_us",  static_cast<float>(m_dr.mean_ns()) * 1.0e-3f);
-            send_named_float(boot_ms, "dr_p99_us",  static_cast<float>(m_dr.percentile_upper_ns(99U)) * 1.0e-3f);
-            send_named_float(boot_ms, "dr_wcet_us", static_cast<float>(m_dr.max_ns) * 1.0e-3f);
-            send_named_float(boot_ms, "enc_max_us", static_cast<float>(m_enc.max_ns) * 1.0e-3f);
-            send_named_float(boot_ms, "tim_dr_us", static_cast<float>(release.max_us));
-            send_named_float(boot_ms, "dr_late", static_cast<float>(release.late));
-            // Legacy consumer-only duration retained for old capture comparisons.
-            send_named_float(boot_ms, "e2e_max_us", static_cast<float>(m_e2e.max_ns) * 1.0e-3f);
-            send_named_float(boot_ms, "ring_ovr",   static_cast<float>(g_imu_ring.overruns()));
-            send_named_float(boot_ms, "ring_hwm",   static_cast<float>(g_ring_hwm));
-            send_named_float(boot_ms, "rx_ovr",     static_cast<float>(g_uart_rx_ring.overruns()));
-            send_named_float(boot_ms, "tx_ovr",     static_cast<float>(g_uart_tx_ring.overruns()));
-            send_named_float(boot_ms, "uart_err",   static_cast<float>(g_uart_rx_errors));
-            send_named_float(boot_ms, "spi_err",    static_cast<float>(g_spi_errors));
-            send_named_float(boot_ms, "dma_err",    static_cast<float>(g_dma_errors));
-            send_named_float(boot_ms, "ew_nis",     spoof.last_nis());
-            send_named_float(boot_ms, "ew_state",   static_cast<float>(static_cast<uint8_t>(spoof.state())));
-            send_named_float(boot_ms, "spoof_us",   static_cast<float>(m_spoof.max_ns) * 1.0e-3f);
-            send_named_float(boot_ms, "rx_frames",  static_cast<float>(rx_parser.stats().rx_frames));
-            send_named_float(boot_ms, "i2c_ok", static_cast<float>(i2c_ok ? 1U : 0U));
-            send_named_float(boot_ms, "bmp_id", static_cast<float>(bmp_id));
-            send_named_float(boot_ms, "mag_id", static_cast<float>(mag_id));
+            const auto report_us = timer_now_us();
+            metrics.snapshot(boot_ms, {
+                {"sens_state", static_cast<float>(health.diagnostic(report_us))},
+                {"bmp_boot", static_cast<float>(bmp_boot)},
+                {"spi_avg_us", static_cast<float>(m_spi.mean_ns()) * 1.0e-3f},
+                {"isr_avg_us", static_cast<float>(m_isr.mean_ns()) * 1.0e-3f},
+                {"isr_max_us", static_cast<float>(m_isr.max_ns) * 1.0e-3f},
+                {"dr_avg_us",  static_cast<float>(m_dr.mean_ns()) * 1.0e-3f},
+                {"dr_p99_us",  static_cast<float>(m_dr.percentile_upper_ns(99U)) * 1.0e-3f},
+                {"dr_wcet_us", static_cast<float>(m_dr.max_ns) * 1.0e-3f},
+                {"enc_max_us", static_cast<float>(m_enc.max_ns) * 1.0e-3f},
+                {"tim_dr_us", static_cast<float>(release.max_us)},
+                {"dr_late", static_cast<float>(release.late)},
+                // Legacy consumer-only duration retained for old capture comparisons.
+                {"e2e_max_us", static_cast<float>(m_e2e.max_ns) * 1.0e-3f},
+                {"ring_ovr",   static_cast<float>(g_imu_ring.overruns())},
+                {"ring_hwm",   static_cast<float>(g_ring_hwm)},
+                {"rx_ovr",     static_cast<float>(g_uart_rx_ring.overruns())},
+                {"tx_ovr",     static_cast<float>(g_uart_tx_ring.overruns())},
+                {"uart_err",   static_cast<float>(g_uart_rx_errors)},
+                {"spi_err",    static_cast<float>(g_spi_errors)},
+                {"dma_err",    static_cast<float>(g_dma_errors)},
+                {"ew_nis",     spoof.last_nis()},
+                {"ew_state",   static_cast<float>(static_cast<uint8_t>(spoof.state()))},
+                {"spoof_us",   static_cast<float>(m_spoof.max_ns) * 1.0e-3f},
+                {"rx_frames",  static_cast<float>(rx_parser.stats().rx_frames)},
+                {"uart_flags", static_cast<float>(g_uart_error_flags)},
+                {"sens_skip", static_cast<float>(skipped_slots)},
+                {"rel_alt_m", height.fresh(report_us) ? baro.altitude_m : NAN},
+                {"mag_used", static_cast<float>(mag_updates)},
+                {"bus_clear", bus_clear ? 1.0f : 0.0f},
+                {"bmp_init", static_cast<float>(bmp_init)},
+                {"mag_init", static_cast<float>(mag_init)},
+                {"bmp_n", static_cast<float>(bmp_count)},
+                {"mag_n", static_cast<float>(mag_count)},
+                {"sens_err", static_cast<float>(sensor_errors)},
+                {"sens_max", static_cast<float>(sensor_max_us)},
+                {"i2c_last", static_cast<float>(sensors.last_error())},
+            });
         }
     }
 }

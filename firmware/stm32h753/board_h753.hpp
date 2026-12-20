@@ -64,9 +64,11 @@ inline void gpio_set_af(stm32h7::GpioRegs* port,
                         uint32_t pin,
                         uint32_t af,
                         uint32_t pupd = 0U,
-                        uint32_t ospeed = 1U) noexcept {
+                        uint32_t ospeed = 1U,
+                        bool open_drain = false) noexcept {
     port->MODER = (port->MODER & ~(3U << (pin * 2U))) | (2U << (pin * 2U));
-    port->OTYPER &= ~(1U << pin);
+    if (open_drain) port->OTYPER |= (1U << pin);
+    else port->OTYPER &= ~(1U << pin);
     port->OSPEEDR = (port->OSPEEDR & ~(3U << (pin * 2U))) | ((ospeed & 3U) << (pin * 2U));
     port->PUPDR = (port->PUPDR & ~(3U << (pin * 2U))) | ((pupd & 3U) << (pin * 2U));
     const uint32_t reg_idx = pin >> 3U;
@@ -144,7 +146,8 @@ inline void led_yellow_toggle() noexcept { gpio_toggle(stm32h7::gpioe(), 1U); }
     gpio_write(pb, 9U, true);
     delay_us(5U);
 
-    return (pb->IDR & (1U << 9U)) != 0U;
+    constexpr uint32_t lines = (1U << 8U) | (1U << 9U);
+    return (pb->IDR & lines) == lines;
 }
 
 // I2C1 Master, 100kHz Standard mode @ 64 MHZ PCLK1
@@ -159,25 +162,12 @@ struct I2c1Bus {
     static constexpr uint32_t kIsrTc    = (1U << 6U);
     static constexpr uint32_t kIsrErr   = (1U << 8U) | (1U << 9U);  // BERR | ARLO
     static constexpr uint32_t kIsrBusy  = (1U << 15U);
-    // 5 ms bounded wait per step (64 MHz / 200 = 320,000 cycles) — never hangs the loop
-    static constexpr uint32_t kTimeoutCycles = kSysClkHz / 200U;
-
     static constexpr uint32_t kTiming100kHz = 0xF0420F13U;
-
-    // Wait for hardware's automatic STOP after a NACK, then clear both flags cleanly.
-    static void finish_nack(stm32h7::I2cRegs* i2c) noexcept {
-        const uint32_t t0 = dwt_cycles();
-        while ((i2c->ISR & kIsrStopf) == 0U) {
-            if (static_cast<uint32_t>(dwt_cycles() - t0) > kTimeoutCycles) {
-                break;
-            }
-        }
-        i2c->ICR = kIsrNackf | kIsrStopf;
-    }
 
     // Standard 0-byte write probe (like Linux i2cdetect): true if addr7 ACKs on the bus.
     [[nodiscard]] bool probe(uint8_t addr7) noexcept {
         auto* i2c = stm32h7::i2c1();
+        constexpr uint32_t kTimeoutCycles = kSysClkHz / 1000U;
         const uint32_t busy_start = dwt_cycles();
         while ((i2c->ISR & kIsrBusy) != 0U) {
             if (static_cast<uint32_t>(dwt_cycles() - busy_start) > kTimeoutCycles) {
@@ -207,18 +197,12 @@ struct I2c1Bus {
         r->APB1LENR |= (1U << 21U);
         (void)r->APB1LENR;
 
-        // run every 9 clock recovery before handing pins to the peripheral
-        const bool bus_clear = i2c1_bus_recover();
-
-        // hand pb8/9 to AF4 and force open drain. set_af clears OTYPER
-        auto* pb = stm32h7::gpiob();
-        gpio_set_af(pb, 8U, 4U, 0U, 0U);
-        gpio_set_af(pb, 9U, 4U, 0U, 0U);
-        pb->OTYPER |= (1U << 8U) | (1U << 9U);
-
-        // config for timing while PE = 0, then enable peripheral PE = 1
         auto* i2c = stm32h7::i2c1();
-        i2c->CR1 = 0U;
+        i2c->CR1 = 0U;  // disable before GPIO recovery, also on runtime abort
+        const bool bus_clear = i2c1_bus_recover();
+        auto* pb = stm32h7::gpiob();
+        gpio_set_af(pb, 8U, 4U, 0U, 0U, true);
+        gpio_set_af(pb, 9U, 4U, 0U, 0U, true);
         i2c->TIMINGR = kTiming100kHz;
         i2c->CR1 = 1U;
         return bus_clear;
@@ -229,97 +213,62 @@ struct I2c1Bus {
                                             std::size_t tx_len,
                                             uint8_t* rx,
                                             std::size_t rx_len) noexcept {
-        if ((tx_len == 0U && rx_len == 0U) || tx_len > 255U || rx_len > 255U) {
-            return hal::BusStatus::InvalidArg;
-        }
+        using Status = hal::BusStatus;
+        if (addr7 > 127U || tx_len > 255U || rx_len > 255U || tx_len + rx_len == 0U ||
+            (tx_len && !tx) || (rx_len && !rx)) return Status::InvalidArg;
+
         auto* i2c = stm32h7::i2c1();
-
-        // Wait for bus idle; if stuck BUSY, trigger 9-clock recovery
-        const uint32_t busy_start = dwt_cycles();
-        while ((i2c->ISR & kIsrBusy) != 0U) {
-            if (static_cast<uint32_t>(dwt_cycles() - busy_start) > kTimeoutCycles) {
-                (void)init();
-                return hal::BusStatus::Timeout;
-            }
-        }
-
-        // clear leftover status flags
-        i2c->ICR = kIsrNackf | kIsrStopf | kIsrErr;
-        const uint32_t sadd = static_cast<uint32_t>(addr7) << 1U;
-        // 1. Write (register address and/or payload)
-        if (tx_len > 0U) {
-            const uint32_t autoend = (rx_len == 0U) ? (1U << 25U) : 0U;
-            i2c->CR2 = sadd
-                     | (static_cast<uint32_t>(tx_len) << 16U)
-                     | autoend
-                     | (1U << 13U);  // START (RD_WRN=0 -> Write)
-
-        for (std::size_t i = 0U; i < tx_len; ++i) {
-            const uint32_t t0 = dwt_cycles();
-            while ((i2c->ISR & (kIsrTxis | kIsrNackf | kIsrErr)) == 0U) {
-                if (static_cast<uint32_t>(dwt_cycles() - t0) > kTimeoutCycles) {
-                        (void)init();
-                        return hal::BusStatus::Timeout;
+        // One active-clock budget including BUSY, repeated START and NACK cleanup.
+        // 100 kHz: 90 us per byte. A 1+6 read gets 1400 us; trim is boot-only.
+        const auto bytes = static_cast<uint32_t>(tx_len + rx_len);
+        const uint32_t budget = (700U + bytes * 100U) * (kSysClkHz / 1'000'000U);
+        const uint32_t start = dwt_cycles();
+        const auto expired = [=] { return dwt_cycles() - start >= budget; };
+        const auto abort_bus = [this] {
+            (void)init();  // bounded GPIO recovery in addition to the transaction budget
+            return Status::Timeout;
+        };
+        const auto wait = [&](uint32_t flag) {
+            while (!expired()) {
+                const uint32_t isr = i2c->ISR;
+                if (isr & kIsrErr) return abort_bus();
+                if (isr & kIsrNackf) {
+                    while (!(i2c->ISR & kIsrStopf)) {
+                        if (expired()) return abort_bus();
                     }
+                    i2c->ICR = kIsrNackf | kIsrStopf;
+                    return Status::Nack;
                 }
-                if ((i2c->ISR & kIsrNackf) != 0U) {
-                    finish_nack(i2c);
-                    return hal::BusStatus::Nack;
-                }
-                if ((i2c->ISR & kIsrErr) != 0U) {
-                    (void)init();
-                    return hal::BusStatus::Timeout;
-                }
+                if (isr & flag) return Status::Ok;
+            }
+            return abort_bus();
+        };
+        while (i2c->ISR & kIsrBusy) {
+            if (expired()) return abort_bus();
+        }
+        i2c->ICR = kIsrNackf | kIsrStopf | kIsrErr;
+        constexpr uint32_t start_bit = 1U << 13U, autoend = 1U << 25U, read = 1U << 10U;
+        const uint32_t command = (static_cast<uint32_t>(addr7) << 1U) | start_bit;
+        if (tx_len) {
+            i2c->CR2 = command | (static_cast<uint32_t>(tx_len) << 16U) | (rx_len ? 0U : autoend);
+            for (std::size_t i = 0; i < tx_len; ++i) {
+                if (auto s = wait(kIsrTxis); s != Status::Ok) return s;
                 i2c->TXDR = tx[i];
             }
-            // Wait for STOPF (write-only) or TC (repeated START coming next)
-            const uint32_t done_flag = (rx_len == 0U) ? kIsrStopf : kIsrTc;
-            const uint32_t t0 = dwt_cycles();
-            while ((i2c->ISR & (done_flag | kIsrNackf | kIsrErr)) == 0U) {
-                if (static_cast<uint32_t>(dwt_cycles() - t0) > kTimeoutCycles) {
-                    (void)init();
-                    return hal::BusStatus::Timeout;
-                }
+        }
+        if (rx_len) {
+            if (tx_len) {
+                if (auto s = wait(kIsrTc); s != Status::Ok) return s;
             }
-            if ((i2c->ISR & kIsrNackf) != 0U) {
-                finish_nack(i2c);
-                return hal::BusStatus::Nack;
-            }
-            if (rx_len == 0U) {
-                i2c->ICR = kIsrStopf;
-                return hal::BusStatus::Ok;
+            i2c->CR2 = command | (static_cast<uint32_t>(rx_len) << 16U) | read | autoend;
+            for (std::size_t i = 0; i < rx_len; ++i) {
+                if (auto s = wait(kIsrRxne); s != Status::Ok) return s;
+                rx[i] = static_cast<uint8_t>(i2c->RXDR);
             }
         }
-        // 2. Read Repeated START if preceded by TX, then AUTOEND STOP
-        i2c->CR2 = sadd
-                 | (1U << 10U)  // RD_WRN = 1 (Read)
-                 | (static_cast<uint32_t>(rx_len) << 16U)
-                 | (1U << 25U)  // AUTOEND = 1 (hardware sends STOP after last byte)
-                 | (1U << 13U); // START
-        for (std::size_t i = 0U; i < rx_len; ++i) {
-            const uint32_t t0 = dwt_cycles();
-            while ((i2c->ISR & (kIsrRxne | kIsrNackf | kIsrErr)) == 0U) {
-                if (static_cast<uint32_t>(dwt_cycles() - t0) > kTimeoutCycles) {
-                    (void)init();
-                    return hal::BusStatus::Timeout;
-                }
-            }
-            if ((i2c->ISR & kIsrNackf) != 0U) {
-                finish_nack(i2c);
-                return hal::BusStatus::Nack;
-            }
-            rx[i] = static_cast<uint8_t>(i2c->RXDR & 0xFFU);
-        }
-        // Wait for hardware AUTOEND STOP to finish
-        const uint32_t t0 = dwt_cycles();
-        while ((i2c->ISR & kIsrStopf) == 0U) {
-            if (static_cast<uint32_t>(dwt_cycles() - t0) > kTimeoutCycles) {
-                (void)init();
-                return hal::BusStatus::Timeout;
-            }
-        }
+        if (auto s = wait(kIsrStopf); s != Status::Ok) return s;
         i2c->ICR = kIsrStopf;
-        return hal::BusStatus::Ok;
+        return Status::Ok;
     }
 };
 // Compile-time proof that I2c1Bus satisfies our portable hal::I2cDevice concept

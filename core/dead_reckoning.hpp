@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/types.hpp"
+#include "core/sensor_health.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -33,7 +34,7 @@ struct DeadReckoningConfig {
 //     flow_rad_y = +v_bx / h_agl + gy   (positive pitch up  adds +gy)
 class DeadReckoning {
 public:
-    explicit constexpr DeadReckoning(DeadReckoningConfig cfg = {}) noexcept : cfg_(cfg) {}
+    explicit constexpr DeadReckoning(const DeadReckoningConfig& cfg = {}) noexcept : cfg_(cfg) {}
 
     void set_gyro_bias(float bx, float by, float bz) noexcept {
         gyro_bias_x_ = bx;
@@ -129,8 +130,9 @@ public:
         est_.attitude.yaw = next_yaw;
     }
 
-    // Tilt-compensated magnetometer yaw update (50 Hz LIS3MDL).
+    // Tilt-compensated magnetometer yaw update (calibrated FRD, magnetic north).
     void update_mag(const MagSample& mag) noexcept {
+        if (has_mag_ && mag.timestamp_us <= last_mag_us_) return;
         if (!std::isfinite(mag.mx_ut) || !std::isfinite(mag.my_ut) || !std::isfinite(mag.mz_ut)) {
             return;
         }
@@ -148,17 +150,21 @@ public:
             return;
         }
 
+        has_mag_ = true;
+        last_mag_us_ = mag.timestamp_us;
         const float mag_yaw = std::atan2(-m_hy, m_hx);
         const float yaw_err = wrap_pi(mag_yaw - est_.attitude.yaw);
         est_.attitude.yaw = wrap_pi(est_.attitude.yaw + cfg_.mag_alpha * yaw_err);
     }
 
-    // Barometer altitude update (50 Hz BMP388) — vertical reference when ToF is out of range.
+    // Barometer altitude update (25 Hz BMP388) — vertical reference when ToF is out of range.
     void update_baro(const BaroSample& baro) noexcept {
+        if (has_baro_ && baro.timestamp_us <= last_baro_us_) return;
         if (!std::isfinite(baro.altitude_m)) {
             return;
         }
         has_baro_ = true;
+        last_baro_us_ = baro.timestamp_us;
         baro_alt_m_ = baro.altitude_m;
         if (est_.valid == 0U) {
             est_.down_m = -baro_alt_m_;
@@ -211,7 +217,9 @@ public:
         if (!finite_ok || !quality_ok || !tof_ok || !tilt_ok) {
             est_.valid = 0U;
             prev_vel_valid_ = false;
-            if (has_baro_) {
+            // Do not replace the last range fix with an old or future pressure fix.
+            if (has_baro_ && flow.timestamp_us >= last_baro_us_ &&
+                flow.timestamp_us - last_baro_us_ <= kPressureMaxAgeUs) {
                 est_.down_m = -baro_alt_m_;
             }
             return est_;
@@ -277,6 +285,8 @@ public:
         prev_vn_ = 0.0f;
         prev_ve_ = 0.0f;
         prev_vel_valid_ = false;
+        has_mag_ = false;
+        last_mag_us_ = last_baro_us_ = 0;
         has_baro_ = false;
         baro_alt_m_ = 0.0f;
     }
@@ -286,12 +296,12 @@ public:
         return std::remainder(angle_rad, kTwoPi);
     }
 
-private:
     [[nodiscard]] static bool is_finite_imu(const ImuSample& s) noexcept {
         return std::isfinite(s.ax) && std::isfinite(s.ay) && std::isfinite(s.az) &&
                std::isfinite(s.gx) && std::isfinite(s.gy) && std::isfinite(s.gz);
     }
 
+private:
     [[nodiscard]] static float clamp_pitch(float pitch_rad) noexcept {
         constexpr float kMaxPitch = 1.48352986f;  // +/-85 deg safety clamp
         if (pitch_rad > kMaxPitch) {
@@ -325,6 +335,8 @@ private:
     float prev_ve_{0.0f};
     bool prev_vel_valid_{false};
 
+    bool has_mag_{};
+    uint64_t last_mag_us_{}, last_baro_us_{};
     bool has_baro_{false};
     float baro_alt_m_{0.0f};
 };

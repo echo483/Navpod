@@ -32,6 +32,7 @@ inline constexpr uint32_t kMsgGlobalPositionInt = 33U;
 inline constexpr uint32_t kMsgCommandLong = 76U;
 inline constexpr uint32_t kMsgCommandAck = 77U;
 inline constexpr uint32_t kMsgOpticalFlow = 100U;
+inline constexpr uint32_t kMsgHighresImu = 105U;
 inline constexpr uint32_t kMsgOpticalFlowRad = 106U;
 inline constexpr uint32_t kMsgRangefinder = 173U;
 inline constexpr uint32_t kMsgNamedValueFloat = 251U;
@@ -52,6 +53,7 @@ struct MsgMeta {
         case kMsgCommandLong:       return MsgMeta{152U, 33U, true};
         case kMsgCommandAck:        return MsgMeta{143U, 10U, true};
         case kMsgOpticalFlow:       return MsgMeta{175U, 34U, true};
+        case kMsgHighresImu:       return MsgMeta{93U,  63U, true};
         case kMsgOpticalFlowRad:    return MsgMeta{138U, 44U, true};
         case kMsgRangefinder:       return MsgMeta{83U,  8U,  true};
         case kMsgNamedValueFloat:   return MsgMeta{170U, 18U, true};

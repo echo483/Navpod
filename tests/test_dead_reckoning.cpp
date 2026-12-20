@@ -1,4 +1,5 @@
 #include "core/dead_reckoning.hpp"
+#include "core/bench_sensors.hpp"
 #include "core/spoof_detector.hpp"
 #include "core/types.hpp"
 
@@ -224,7 +225,9 @@ void test_400m_square_and_yaw_seam() {
         constexpr float kTestPitch = -15.0f * kDeg2Rad;
         dr.set_attitude(AttitudeRad{kTestRoll, kTestPitch, DeadReckoning::wrap_pi(yaw + 0.15f)});
         for (int m = 0; m < 150; ++m) {
-            dr.update_mag(synth_mag(t_us, kTestRoll, kTestPitch, yaw));
+            // Distinct 40 Hz conversions, not 150 copies of one observation.
+            const auto mag_tick = static_cast<uint64_t>(leg * 150 + m);
+            dr.update_mag(synth_mag(mag_tick * 25000U, kTestRoll, kTestPitch, yaw));
         }
         assert(std::fabs(DeadReckoning::wrap_pi(dr.estimate().attitude.yaw - yaw)) < 0.01f);
 
@@ -435,6 +438,63 @@ void test_end_to_end_contested_ew_mission() {
     assert(drift_pct < 3.5f);       // bounded by RSS(1.5% flow scale, sin(1.5 deg)=2.62% yaw bias, gyro drift)
 }
 
+void test_bench_sensors() {
+    DeadReckoning dr;
+    navpod::RelativeHeight height;
+    BaroSample p{};
+    assert(!height.update(0, NAN, 20, p));
+    assert(!height.update(1, 90000, 20, p));
+    // Long startup gap restarts the reference. Replays can't finish warmup.
+    for (unsigned i = 0; i < 24; ++i) {
+        const auto us = 300000U + 40000U * i;
+        assert(!height.update(us, 100000, 20, p));
+        assert(!height.update(us, 90000, 20, p));
+    }
+    assert(height.update(1260000, 100000, 20, p) && p.altitude_m == 0);
+    assert(height.update(1300000, 99950, 20, p));
+    assert(std::abs(p.altitude_m - 0.8434f) < 0.001f);
+    dr.update_baro(p);
+    assert(dr.estimate().down_m == -p.altitude_m);
+    assert(height.fresh(1500000) && !height.fresh(1500001));
+    assert(height.update(1600000, 100010, 20, p) && p.altitude_m < 0);
+
+    // Synthetic fixture only: chip Y -> forward, -X -> right; mild X scale error.
+    constexpr navpod::MagCalibration cal{{1, 2, 3}, {{0,1,0},{-2,0,0},{0,0,1}}, 20, 70};
+    MagSample field{};
+    assert(!cal.apply(0, NAN, 2, 3, field));
+    assert(!cal.apply(0, 1, 2, 3, field));
+    assert(!cal.apply(0, 100, 2, 3, field));
+    assert(cal.apply(1600001, 16, 2, 43, field));
+    assert(field.mx_ut == 0 && field.my_ut == -30 && field.mz_ut == 40);
+    dr.update_mag(field);
+    assert(dr.estimate().attitude.yaw > 0);
+}
+
+void test_aux_replay() {
+    DeadReckoning dr;
+    dr.update_mag({100, 0, -40, 0});
+    const float yaw = dr.estimate().attitude.yaw;
+    assert(yaw > 0);
+    dr.update_baro({100, 100000, 3, 20});
+    for (auto t : {100U, 99U}) {
+        dr.update_mag({t, 0, 40, 0});
+        dr.update_baro({t, 100000, 20, 20});
+        assert(dr.estimate().attitude.yaw == yaw);
+        assert(dr.estimate().down_m == -3);
+    }
+    dr.update_mag({101, 0, -40, 0});
+    dr.update_baro({101, 100000, 4, 20});
+    assert(dr.estimate().attitude.yaw > yaw && dr.estimate().down_m == -4);
+    dr.reset();
+    dr.update_mag({0, 0, -40, 0});
+    dr.update_baro({0, 100000, 5, 20});
+    assert(dr.estimate().attitude.yaw == yaw && dr.estimate().down_m == -5);
+    const auto range = dr.update_flow({10000, 0, 0, 2, 200, 1});
+    assert(range.down_m == -2);
+    const auto stale = dr.update_flow({200001, 0, 0, 2, 0, 0});
+    assert(!stale.valid && stale.down_m == -2);
+}
+
 void test_stale_samples_preserve_gyro_window() {
     DeadReckoning dr;
     dr.update_imu({1000U, 0.0f, 0.0f, -kG, 0.0f, 0.0f, 0.0f});
@@ -457,6 +517,8 @@ void test_stale_samples_preserve_gyro_window() {
 
 int main() {
     std::printf("Running test_dead_reckoning:\n");
+    test_bench_sensors();
+    test_aux_replay();
     test_stale_samples_preserve_gyro_window();
     test_hover_gyro_rejection_and_spoof_immunity();
     test_slant_range_projection();

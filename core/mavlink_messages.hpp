@@ -28,6 +28,45 @@ inline constexpr uint8_t kMavlinkVersion = 3U;
 // ============================================================================
 // Typed MAVLink v2 Payload Structs (all trivially copyable for ring transit)
 // ============================================================================
+// Independent updates: never imply that the three sensors sampled together.
+// Callers must inspect fields_updated. Unavailable data is NaN, not a fake zero.
+struct HighresUpdate {
+    uint64_t timestamp_us;
+    uint16_t fields_updated;
+    float ax{NAN}, ay{NAN}, az{NAN}, gx{NAN}, gy{NAN}, gz{NAN};
+    float x_gauss{NAN}, y_gauss{NAN}, z_gauss{NAN};
+    float pressure_hpa{NAN}, temp_c{NAN};
+
+    static HighresUpdate imu(const ImuSample& s) noexcept {
+        return {s.timestamp_us, 0x003f, s.ax, s.ay, s.az, s.gx, s.gy, s.gz};
+    }
+    static HighresUpdate mag(uint64_t us, float x_ut, float y_ut, float z_ut) noexcept {
+        HighresUpdate u{us, 0x01c0};
+        u.x_gauss = x_ut * 0.01f;
+        u.y_gauss = y_ut * 0.01f;
+        u.z_gauss = z_ut * 0.01f;
+        return u;
+    }
+    static HighresUpdate baro(uint64_t us, float pa, float c) noexcept {
+        HighresUpdate u{us, 0x1200};
+        u.pressure_hpa = pa * 0.01f;
+        u.temp_c = c;
+        return u;
+    }
+};
+
+[[nodiscard]] inline std::size_t encode_highres(uint8_t* out, std::size_t cap, uint8_t seq,
+                                               uint8_t sys, uint8_t comp, const HighresUpdate& u,
+                                               TxLinkStats* stats = nullptr) noexcept {
+    uint8_t p[62]{};  // omit zero id extension
+    put_u64_le(p, u.timestamp_us);
+    const float values[]{u.ax, u.ay, u.az, u.gx, u.gy, u.gz, u.x_gauss, u.y_gauss,
+                         u.z_gauss, u.pressure_hpa, NAN, NAN, u.temp_c};
+    for (std::size_t i = 0; i < 13; ++i) put_f32_le(p + 8 + 4 * i, values[i]);
+    put_u16_le(p + 60, u.fields_updated);
+    return encode_frame(out, cap, kMsgHighresImu, seq, sys, comp, p, sizeof(p), stats);
+}
+
 struct MsgHeartbeat {
     uint32_t custom_mode;
     uint8_t type;
@@ -275,8 +314,9 @@ static_assert(std::is_trivially_copyable_v<MsgStatusText>);
     put_u32_le(p + 0, time_boot_ms);
     put_f32_le(p + 4, value);
     if (name_cstr != nullptr) {
-        for (std::size_t i = 0U; i < 10U && name_cstr[i] != '\0'; ++i) {
-            p[8U + i] = static_cast<uint8_t>(name_cstr[i]);
+        // MAVLink names may occupy all ten bytes with no terminator.
+        for (auto* dst = p + 8; dst != p + sizeof(p) && *name_cstr; ++dst) {
+            *dst = static_cast<uint8_t>(*name_cstr++);
         }
     }
     return encode_frame(out_buf, out_cap, kMsgNamedValueFloat, seq, sysid, compid, p, 18U, tx);
