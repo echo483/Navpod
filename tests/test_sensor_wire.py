@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from mav_monitor import Monitor, describe_health, describe_i2c, mav
-from stationary import GYRO_KEYS, summarize, window
+from stationary import BOOT_KEYS_V34, GYRO_KEYS, summarize, window
 
 
 def check(exe):
@@ -87,7 +87,8 @@ def check(exe):
     check_v33_rotation()
 
 
-def _build_stationary_frames(*, gyro_keys=GYRO_KEYS, snapshots=12, dup_key=None, mutate_gyro=False):
+def _build_stationary_frames(*, gyro_keys=GYRO_KEYS, snapshots=12, dup_key=None, mutate_gyro=False,
+                             include_wdg=False, stall_wdg=False):
     fixed_keys = (
         "sens_state", "bmp_boot", "spi_avg_us", "isr_avg_us", "isr_max_us",
         "dr_avg_us", "dr_p99_us", "dr_wcet_us", "enc_max_us", "tim_dr_us",
@@ -97,7 +98,8 @@ def _build_stationary_frames(*, gyro_keys=GYRO_KEYS, snapshots=12, dup_key=None,
         "bus_clear", "bmp_init", "mag_init", "bmp_n", "mag_n", "sens_err",
         "sens_max", "i2c_last",
     )
-    assert len(fixed_keys) == 35
+    if include_wdg:
+        fixed_keys = (*fixed_keys, "wdg_kicks")
     encoder = mav.MAVLink(None, srcSystem=1, srcComponent=191)
     raw = bytearray()
 
@@ -106,7 +108,8 @@ def _build_stationary_frames(*, gyro_keys=GYRO_KEYS, snapshots=12, dup_key=None,
         encoder.seq = (encoder.seq + 1) % 256
 
     if gyro_keys:
-        emit(encoder.statustext_encode(6, b"NAVPOD: CAL DONE - TIM2 200Hz SENSOR V3.3"))
+        banner = b"NAVPOD: CAL DONE - TIM2 200Hz SENSOR V3.4" if include_wdg else b"NAVPOD: CAL DONE - TIM2 200Hz SENSOR V3.3"
+        emit(encoder.statustext_encode(6, banner))
     duration_us = snapshots * 500_000
     for us in range(0, duration_us + 1, 50_000):
         emit(encoder.highres_imu_encode(us, 0.0, 0.0, -9.81, 0.0, 0.0, 0.0,
@@ -127,7 +130,7 @@ def _build_stationary_frames(*, gyro_keys=GYRO_KEYS, snapshots=12, dup_key=None,
         ms = (idx + 1) * 500
         if gyro_keys:
             gkey = gyro_keys[idx % len(gyro_keys)]
-            gval = 0.01 if gkey == "gc_check" else 1.0
+            gval = 0.01 if gkey == "gc_check" else (6.0 if gkey == "rst_cause" else 1.0)
             if mutate_gyro and idx >= len(gyro_keys):
                 gval += 0.5
             emit(encoder.named_value_float_encode(ms, gkey.encode(), gval))
@@ -141,6 +144,8 @@ def _build_stationary_frames(*, gyro_keys=GYRO_KEYS, snapshots=12, dup_key=None,
                 val = 1.0
             elif key in ("bmp_n", "mag_n"):
                 val = float(idx + 1)
+            elif key == "wdg_kicks":
+                val = 5.0 if stall_wdg else float((idx + 1) * 5)
             emit(encoder.named_value_float_encode(ms, key.encode(), val))
             if dup_key == key and idx == 2:
                 emit(encoder.named_value_float_encode(ms, key.encode(), val))
@@ -149,7 +154,10 @@ def _build_stationary_frames(*, gyro_keys=GYRO_KEYS, snapshots=12, dup_key=None,
 
 
 def check_v33_rotation():
-    # Valid V3.3 10-key rotation and backward-compatible V3.2 35-key stream.
+    # Valid V3.4 (11-key rotation + wdg_kicks), V3.3 (10-key), and V3.2 (35-key) streams.
+    assert summarize(_build_stationary_frames(gyro_keys=BOOT_KEYS_V34, snapshots=13, include_wdg=True)) == []
+    assert "wdg_kicks: no progress" in summarize(
+        _build_stationary_frames(gyro_keys=BOOT_KEYS_V34, snapshots=13, include_wdg=True, stall_wdg=True))
     assert summarize(_build_stationary_frames()) == []
     assert summarize(_build_stationary_frames(gyro_keys=())) == []
     # Missing key, out-of-order rotation, duplicate key, and changing diagnostic value must fail.
@@ -158,13 +166,14 @@ def check_v33_rotation():
         {"gyro_keys": (GYRO_KEYS[1], GYRO_KEYS[0], *GYRO_KEYS[2:])},
         {"dup_key": "spi_err"},
         {"mutate_gyro": True},
+        {"gyro_keys": GYRO_KEYS, "include_wdg": True},  # V3.4 missing rst_cause
     )
     for kwargs in bad_cases:
         try:
             summarize(_build_stationary_frames(**kwargs))
         except ValueError:
             continue
-        raise AssertionError(f"bad V3.3 telemetry accepted: {kwargs}")
+        raise AssertionError(f"bad V3.x telemetry accepted: {kwargs}")
 
 
 if __name__ == "__main__":

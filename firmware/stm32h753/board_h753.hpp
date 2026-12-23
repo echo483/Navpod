@@ -609,4 +609,44 @@ inline void tim2_start_200hz() noexcept {
     t->CR1 = 1U;      // CEN: start timer
 }
 
+// ============================================================================
+// RCC Reset Status (RM0433 §8.7.36) & Independent Watchdog IWDG1 (RM0433 §45)
+// ============================================================================
+[[nodiscard]] inline uint32_t read_and_clear_rcc_rsr() noexcept {
+    auto* r = stm32h7::rcc();
+    const uint32_t rsr = r->RSR;
+    r->RSR |= (1U << 16U);   // RMVF: clear reset flags
+    (void)r->RSR;
+    r->RSR &= ~(1U << 16U);  // release RMVF so future resets latch
+    return rsr;
+}
+
+[[nodiscard]] inline bool iwdg1_start(uint32_t prescaler_reg, uint32_t reload_reg) noexcept {
+    // Freeze IWDG1 only when halted under SWD/GDB (DBGMCU_APB4FZ1.DBG_IWDG1 = bit 18).
+    stm32h7::reg32(stm32h7::kDbgmcuApb4Fz1) |= (1U << 18U);
+
+    auto* w = stm32h7::iwdg1();
+    w->KR = 0xCCCCU;  // start IWDG1 & LSI oscillator
+    w->KR = 0x5555U;  // unlock PR and RLR
+
+    constexpr uint32_t kWaitCycles = (kSysClkHz / 1000U) * 50U;  // 50 ms bounded LSI sync
+    auto wait_ready = [&]() noexcept -> bool {
+        const uint32_t start = dwt_cycles();
+        while ((w->SR & 0x03U) != 0U) {  // PVU | RVU
+            if (static_cast<uint32_t>(dwt_cycles() - start) >= kWaitCycles) return false;
+        }
+        return true;
+    };
+    if (!wait_ready()) return false;
+    w->PR = prescaler_reg & 0x7U;
+    w->RLR = reload_reg & 0xFFFU;
+    if (!wait_ready()) return false;
+    w->KR = 0xAAAAU;  // reload counter from RLR
+    return true;
+}
+
+inline void iwdg1_kick() noexcept {
+    stm32h7::iwdg1()->KR = 0xAAAAU;
+}
+
 }  // namespace navpod::board

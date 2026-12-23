@@ -47,7 +47,9 @@ inline volatile uint32_t& reg32(uint32_t addr) noexcept {
 inline constexpr uint32_t kD2Apb1Base = 0x40000000U;
 inline constexpr uint32_t kD2Apb2Base = 0x40010000U;
 inline constexpr uint32_t kD2Ahb1Base = 0x40020000U;
+inline constexpr uint32_t kD3Apb1Base = 0x58000000U;
 inline constexpr uint32_t kD3Ahb1Base = 0x58020000U;
+inline constexpr uint32_t kDbgmcuBase = 0x5C001000U;
 
 inline constexpr uint32_t kTim2Base        = kD2Apb1Base + 0x0000U;
 inline constexpr uint32_t kUsart3Base      = kD2Apb1Base + 0x4800U;
@@ -57,6 +59,8 @@ inline constexpr uint32_t kDma1Base        = kD2Ahb1Base + 0x0000U;
 inline constexpr uint32_t kDma1Stream0Base = kDma1Base   + 0x0010U;
 inline constexpr uint32_t kDma1Stream1Base = kDma1Base   + 0x0028U;
 inline constexpr uint32_t kDmamux1Base     = kD2Ahb1Base + 0x0800U;
+inline constexpr uint32_t kIwdg1Base       = kD3Apb1Base + 0x4800U;
+inline constexpr uint32_t kDbgmcuApb4Fz1   = kDbgmcuBase + 0x0054U;
 
 inline constexpr uint32_t kGpioABase  = kD3Ahb1Base + 0x0000U;
 inline constexpr uint32_t kGpioBBase  = kD3Ahb1Base + 0x0400U;
@@ -99,7 +103,8 @@ struct RccRegs {
     volatile uint32_t D2CCIP1R;      // 0x50
     volatile uint32_t D2CCIP2R;      // 0x54
     volatile uint32_t D3CCIPR;       // 0x58
-    uint32_t reserved4[30];          // 0x5C..0xD0
+    uint32_t reserved4[29];          // 0x5C..0xCC
+    volatile uint32_t RSR;           // 0xD0: Reset status register
     volatile uint32_t AHB3ENR;       // 0xD4
     volatile uint32_t AHB1ENR;       // 0xD8
     volatile uint32_t AHB2ENR;       // 0xDC
@@ -111,6 +116,7 @@ struct RccRegs {
     volatile uint32_t APB4ENR;       // 0xF4
 };
 static_assert(offsetof(RccRegs, D2CCIP1R) == 0x50U);
+static_assert(offsetof(RccRegs, RSR)      == 0xD0U);
 static_assert(offsetof(RccRegs, AHB1ENR)  == 0xD8U);
 static_assert(offsetof(RccRegs, AHB2ENR)  == 0xDCU);
 static_assert(offsetof(RccRegs, AHB4ENR)  == 0xE0U);
@@ -217,6 +223,15 @@ struct DmamuxChannelRegs {
     volatile uint32_t CCR;   // 0x00
 };
 
+struct IwdgRegs {
+    volatile uint32_t KR;    // 0x00: Key register
+    volatile uint32_t PR;    // 0x04: Prescaler register
+    volatile uint32_t RLR;   // 0x08: Reload register
+    volatile uint32_t SR;    // 0x0C: Status register
+    volatile uint32_t WINR;  // 0x10: Window register
+};
+static_assert(offsetof(IwdgRegs, WINR) == 0x10U);
+
 inline MpuRegs*           mpu()          noexcept { return reinterpret_cast<MpuRegs*>(kMpuBaseAddr); }
 inline RccRegs*           rcc()          noexcept { return reinterpret_cast<RccRegs*>(kRccBase); }
 inline GpioRegs*          gpioa()        noexcept { return reinterpret_cast<GpioRegs*>(kGpioABase); }
@@ -230,6 +245,7 @@ inline TimRegs*           tim2()         noexcept { return reinterpret_cast<TimR
 inline DmaRegs*           dma1()         noexcept { return reinterpret_cast<DmaRegs*>(kDma1Base); }
 inline DmaStreamRegs*     dma1_stream0() noexcept { return reinterpret_cast<DmaStreamRegs*>(kDma1Stream0Base); }
 inline DmaStreamRegs*     dma1_stream1() noexcept { return reinterpret_cast<DmaStreamRegs*>(kDma1Stream1Base); }
+inline IwdgRegs*          iwdg1()        noexcept { return reinterpret_cast<IwdgRegs*>(kIwdg1Base); }
 inline DmamuxChannelRegs* dmamux1_ch(uint32_t ch) noexcept {
     return reinterpret_cast<DmamuxChannelRegs*>(kDmamux1Base + ch * 4U);
 }

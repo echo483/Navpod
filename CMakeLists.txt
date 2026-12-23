@@ -60,6 +60,11 @@ target_link_libraries(test_sensors PRIVATE navpod_core)
 navpod_apply_warnings(test_sensors)
 add_test(NAME sensors COMMAND test_sensors)
 
+add_executable(test_watchdog tests/test_watchdog.cpp)
+target_link_libraries(test_watchdog PRIVATE navpod_core)
+navpod_apply_warnings(test_watchdog)
+add_test(NAME watchdog COMMAND test_watchdog)
+
 # Keep the C++ suite usable without the optional serial-monitor environment.
 set(NAVPOD_MONITOR_PYTHON "${CMAKE_SOURCE_DIR}/.venv/bin/python" CACHE FILEPATH
     "Python interpreter with pymavlink and pyserial")

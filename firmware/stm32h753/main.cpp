@@ -7,6 +7,7 @@
 #include "core/gyro_calibration.hpp"
 #include "core/ring_buffer.hpp"
 #include "core/spoof_detector.hpp"
+#include "core/watchdog_policy.hpp"
 #include "drivers/ism330dhcx.hpp"
 #include "hal/bus.hpp"
 #include "core/sensor_schedule.hpp"
@@ -132,7 +133,7 @@ void send_sensor(const mav::HighresUpdate& update) noexcept {
 // original report timestamp and leave UART capacity for sensor and command traffic.
 struct MetricReport {
     struct Entry { const char* name; float value; };
-    static constexpr unsigned kCapacity = 36;
+    static constexpr unsigned kCapacity = 37;
     // Alternate 10/15 ms spacing. Finish with margin before the next snapshot.
     static_assert((kCapacity * 5U + 1U) / 2U < 100U);
     Entry entries[kCapacity]{};
@@ -252,6 +253,7 @@ extern "C" void USART3_IRQHandler() {
 }
 
 extern "C" void navpod_main() {
+    const uint8_t reset_cause = watchdog::decode_rcc_rsr(read_and_clear_rcc_rsr());
     dwt_init();
     clocks_and_leds_init();
     usart3_init();
@@ -261,6 +263,13 @@ extern "C" void navpod_main() {
     delay_ms(50U);
     send_heartbeat();
     send_statustext(6U, "NAVPOD H753ZIT6 BOOT (64MHz, I+D-Cache, SPI1 DMA)");
+    if ((reset_cause & watchdog::kResetIwdg1) != 0U) {
+        send_statustext(3U, "NAVPOD: RESET CAUSE=IWDG1");
+    } else if ((reset_cause & watchdog::kResetPor) != 0U) {
+        send_statustext(6U, "NAVPOD: RESET CAUSE=POR");
+    } else if ((reset_cause & watchdog::kResetPin) != 0U) {
+        send_statustext(6U, "NAVPOD: RESET CAUSE=PIN");
+    }
 
     // 1. Probe & configure ISM330DHCX over SPI1 (retry every 500 ms until sensor responds 0x6B)
     uint8_t who_am_i = 0U;
@@ -322,6 +331,7 @@ extern "C" void navpod_main() {
         {"gc_ready", static_cast<float>(cal.first_ready)},
         {"gc_skip", static_cast<float>(cal.skipped)},
         {"gc_retry", static_cast<float>(retries)},
+        {"rst_cause", static_cast<float>(reset_cause)},
     };
     unsigned cal_index = 0;
     led_yellow(false);
@@ -336,7 +346,7 @@ extern "C" void navpod_main() {
         send_statustext(3U, "NAVPOD: DMA NOT IDLE - RETRY");
         delay_ms(500U);
     }
-    send_statustext(6U, "NAVPOD: CAL DONE - TIM2 200Hz SENSOR V3.3");
+    send_statustext(6U, "NAVPOD: CAL DONE - TIM2 200Hz SENSOR V3.4");
 
     // 3. Foreground owns the parser and estimator; interrupts only publish inputs.
     DeadReckoning dr;
@@ -382,7 +392,14 @@ extern "C" void navpod_main() {
     uint32_t bmp_count{}, mag_count{}, sensor_errors{}, sensor_max_us{};
     SensorWatches health(bmp_init == hal::BusStatus::Ok, mag_init == hal::BusStatus::Ok);
     MetricReport metrics{};
+    watchdog::WatchdogPolicy wdg_policy{0U};
 
+    // Arm hardware IWDG1 (500 ms nominal) only when entering the 200 Hz runtime loop.
+    constexpr auto kWdgCfg = watchdog::iwdg_config_lsi32k(watchdog::kTimeoutMs);
+    const bool wdg_armed = iwdg1_start(kWdgCfg.prescaler_reg, kWdgCfg.reload_reg);
+    if (!wdg_armed) {
+        send_statustext(3U, "NAVPOD: IWDG1 INIT TIMEOUT");
+    }
     tim2_start_200hz();
 
     while (true) {
@@ -556,6 +573,15 @@ extern "C" void navpod_main() {
                 const auto elapsed = static_cast<uint32_t>(timer_now_us() - start_us);
                 if (elapsed > sensor_max_us) sensor_max_us = elapsed;
             }
+            if (wdg_armed) {
+                const auto wdg_now = timer_now_us();
+                if (wdg_policy.evaluate(wdg_now, sample_count,
+                                        health.imu.state(wdg_now),
+                                        health.baro.state(wdg_now),
+                                        health.mag.state(wdg_now)) == watchdog::Decision::Kick) {
+                    iwdg1_kick();
+                }
+            }
         } else if (!report) {
             asm volatile("cpsid i" ::: "memory");
             if (g_imu_ring.empty() && g_uart_rx_ring.empty()) {
@@ -614,6 +640,7 @@ extern "C" void navpod_main() {
                 {"sens_err", static_cast<float>(sensor_errors)},
                 {"sens_max", static_cast<float>(sensor_max_us)},
                 {"i2c_last", static_cast<float>(sensors.last_error())},
+                {"wdg_kicks", static_cast<float>(wdg_policy.kicks())},
             });
             if (++cal_index == std::size(calibration)) cal_index = 0;
         }

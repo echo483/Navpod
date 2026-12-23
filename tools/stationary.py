@@ -38,6 +38,17 @@ def window(raw, prefix=b""):
 
 GYRO_KEYS = ("gc_bx", "gc_by", "gc_bz", "gc_check", "gc_rz", "gc_oldz",
              "gc_peakz", "gc_ready", "gc_skip", "gc_retry")
+BOOT_KEYS_V34 = (*GYRO_KEYS, "rst_cause")
+
+
+def describe_reset_cause(mask_val):
+    if not math.isfinite(mask_val) or mask_val < 0 or mask_val != int(mask_val):
+        return "INVALID"
+    mask = int(mask_val)
+    bits = ((0x10, "IWDG1"), (0x20, "WWDG1"), (0x08, "SFT"), (0x04, "POR"),
+            (0x01, "BOR"), (0x02, "PIN"), (0x40, "LPWR"))
+    names = [name for bit, name in bits if mask & bit]
+    return "|".join(names) if names else "NONE"
 
 
 def describe(name, seconds, values):
@@ -66,7 +77,7 @@ def summarize(frames):
                 raise ValueError(f"{key}: duplicate diagnostic in snapshot {m.time_boot_ms}")
             metrics[key].append((m.time_boot_ms, m.value))
             reports[m.time_boot_ms].add(key)
-            if key in GYRO_KEYS:
+            if key in BOOT_KEYS_V34:
                 if m.time_boot_ms in gyro_at:
                     raise ValueError(f"multiple gyro diagnostics in snapshot {m.time_boot_ms}")
                 gyro_at[m.time_boot_ms] = key
@@ -75,21 +86,24 @@ def summarize(frames):
         elif isinstance(m, mav.MAVLink_attitude_message):
             attitude.append(m)
             monitor.end_us = max(monitor.end_us, 1000*m.time_boot_ms)
-    gyro = {key: metrics.pop(key) for key in GYRO_KEYS if key in metrics}
-    if monitor.invalid or len(metrics) != 35 or len(reports) < 3:
+    has_v34 = "rst_cause" in metrics or "wdg_kicks" in metrics
+    rot_keys = BOOT_KEYS_V34 if has_v34 else GYRO_KEYS
+    fixed_expected = 36 if has_v34 else 35
+    gyro = {key: metrics.pop(key) for key in rot_keys if key in metrics}
+    if monitor.invalid or len(metrics) != fixed_expected or len(reports) < 3:
         raise ValueError("invalid samples or incomplete V3.x telemetry")
-    expected = 35 + bool(gyro)
+    expected = fixed_expected + bool(gyro)
     interior = list(reports.items())[1:-1]
     if any(len(row) != expected for _, row in interior):
         raise ValueError("incomplete interior snapshot")
     if gyro:
-        if (len(gyro) != len(GYRO_KEYS) or
+        if (len(gyro) != len(rot_keys) or
                 any(ts not in gyro_at for ts, _ in interior) or
                 any(len({v for _, v in points}) != 1 or not math.isfinite(points[0][1])
                     for points in gyro.values())):
             raise ValueError("incomplete or changing V3.3 calibration diagnostics")
         gyro_seq = sorted(gyro_at.items())
-        if any(t1 - t0 != 500 or (GYRO_KEYS.index(k1) - GYRO_KEYS.index(k0)) % len(GYRO_KEYS) != 1
+        if any(t1 - t0 != 500 or (rot_keys.index(k1) - rot_keys.index(k0)) % len(rot_keys) != 1
                for (t0, k0), (t1, k1) in pairwise(gyro_seq)):
             raise ValueError("out-of-order or non-contiguous V3.3 calibration rotation")
     for key, points in metrics.items():
@@ -99,8 +113,9 @@ def summarize(frames):
             raise ValueError(f"{key}: expected continuous 500 ms snapshots")
     if gyro:
         values = {key: points[0][1] for key, points in gyro.items()}
+        extra = f" rst_cause={describe_reset_cause(values['rst_cause'])}" if "rst_cause" in values else ""
         print("Accepted boot calibration (FRD deg/s): " + " ".join(
-            f"{key}={values[key]:.6g}" for key in GYRO_KEYS))
+            f"{key}={values[key]:.6g}" for key in GYRO_KEYS) + extra)
     print("Channel                 n          mean         SD           min           max   trend/min   resid SD")
     for name, mask in (("IMU", 63), ("mag", 448), ("baro", 4608)):
         samples = streams[mask]
@@ -145,6 +160,8 @@ def summarize(frames):
     for key in ("bmp_n", "mag_n"):
         if len(metrics[key]) < 2 or any(b[1] <= a[1] for a, b in pairwise(metrics[key])):
             issues.append(f"{key}: no progress")
+    if "wdg_kicks" in metrics and (len(metrics["wdg_kicks"]) < 2 or any(b[1] <= a[1] for a, b in pairwise(metrics["wdg_kicks"]))):
+        issues.append("wdg_kicks: no progress")
     return issues
 
 
