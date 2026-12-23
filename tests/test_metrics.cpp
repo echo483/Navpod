@@ -1,6 +1,7 @@
 #include "core/dead_reckoning.hpp"
 #include "core/mavlink_messages.hpp"
 #include "core/metrics.hpp"
+#include "firmware/stm32h753/uart_rx.hpp"
 #include "core/ring_buffer.hpp"
 #include "core/spoof_detector.hpp"
 #include "core/types.hpp"
@@ -15,6 +16,36 @@ using namespace navpod;
 using namespace navpod::mav;
 
 namespace {
+
+void test_rx_faults() {
+    struct Fifo {
+        struct Status {
+            unsigned head{};
+            operator uint32_t() const {
+                constexpr uint32_t flags[]{0x20, 0x22, 0x21, 0x24, 0x28, 0x20, 0};
+                return flags[head];
+            }
+        } ISR;
+        struct Data {
+            Status& status;
+            operator uint8_t() const { return static_cast<uint8_t>(status.head++); }
+        } RDR{ISR};
+        uint32_t ICR{};
+    } port;
+    volatile stm32h7::RxFaults faults{};
+    unsigned n = 0;
+    stm32h7::drain_rx(port, faults, 0U, [&](uint8_t byte) {
+        constexpr uint8_t good[]{0U, 4U, 5U};
+        assert(n < 3U && good[n] == byte);
+        ++n;
+    });
+    assert(n == 3U && port.ISR.head == 6U && port.ICR == 8U);
+    assert(faults.count == 4U && faults.flags == 15U && faults.first_tick == 0U);
+    struct Empty { uint32_t ISR{8U}, ICR{}, RDR{}; } empty;
+    stm32h7::drain_rx(empty, faults, 37U, [](uint8_t) { assert(false); });
+    assert(faults.count == 5U && faults.first_tick == 0U && faults.last_tick == 37U);
+    assert(empty.ICR == 8U);
+}
 
 using Clock = std::chrono::steady_clock;
 
@@ -226,9 +257,10 @@ void test_full_pipeline_observability() {
 
 int main() {
     std::printf("Running test_metrics:\n");
+    test_rx_faults();
     test_release_timing();
     test_stage_histogram_and_percentiles();
     test_full_pipeline_observability();
-    std::printf("test_metrics: all 3 tests passed\n");
+    std::printf("test_metrics: all 4 tests passed\n");
     return 0;
 }

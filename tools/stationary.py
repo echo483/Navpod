@@ -89,6 +89,11 @@ def summarize(frames):
     has_v34 = "rst_cause" in metrics or "wdg_kicks" in metrics
     rot_keys = BOOT_KEYS_V34 if has_v34 else GYRO_KEYS
     fixed_expected = 36 if has_v34 else 35
+    timing = {"ue_first", "ue_last"}
+    if timing.intersection(metrics):
+        if not has_v34 or not timing.issubset(metrics):
+            raise ValueError("incomplete UART fault timing")
+        fixed_expected += len(timing)
     gyro = {key: metrics.pop(key) for key in rot_keys if key in metrics}
     if monitor.invalid or len(metrics) != fixed_expected or len(reports) < 3:
         raise ValueError("invalid samples or incomplete V3.x telemetry")

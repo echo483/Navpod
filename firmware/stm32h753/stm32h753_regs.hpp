@@ -166,6 +166,9 @@ struct UsartRegs {
     volatile uint32_t TDR;    // 0x28
     volatile uint32_t PRESC;  // 0x2C
 };
+static_assert(offsetof(UsartRegs, ISR) == 0x1CU);
+static_assert(offsetof(UsartRegs, ICR) == 0x20U);
+static_assert(offsetof(UsartRegs, RDR) == 0x24U);
 static_assert(offsetof(UsartRegs, TDR) == 0x28U);
 
 struct I2cRegs {

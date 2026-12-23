@@ -85,10 +85,12 @@ def check(exe):
             continue
         raise AssertionError("incomplete or damaged window accepted")
     check_v33_rotation()
+    assert summarize(_build_stationary_frames(gyro_keys=BOOT_KEYS_V34, include_wdg=True,
+                                              uart_keys=("ue_first", "ue_last"))) == []
 
 
 def _build_stationary_frames(*, gyro_keys=GYRO_KEYS, snapshots=12, dup_key=None, mutate_gyro=False,
-                             include_wdg=False, stall_wdg=False):
+                             include_wdg=False, stall_wdg=False, uart_keys=()):
     fixed_keys = (
         "sens_state", "bmp_boot", "spi_avg_us", "isr_avg_us", "isr_max_us",
         "dr_avg_us", "dr_p99_us", "dr_wcet_us", "enc_max_us", "tim_dr_us",
@@ -99,7 +101,7 @@ def _build_stationary_frames(*, gyro_keys=GYRO_KEYS, snapshots=12, dup_key=None,
         "sens_max", "i2c_last",
     )
     if include_wdg:
-        fixed_keys = (*fixed_keys, "wdg_kicks")
+        fixed_keys = (*fixed_keys, *uart_keys, "wdg_kicks")
     encoder = mav.MAVLink(None, srcSystem=1, srcComponent=191)
     raw = bytearray()
 
@@ -162,6 +164,7 @@ def check_v33_rotation():
     assert summarize(_build_stationary_frames(gyro_keys=())) == []
     # Missing key, out-of-order rotation, duplicate key, and changing diagnostic value must fail.
     bad_cases = (
+        {"gyro_keys": BOOT_KEYS_V34, "include_wdg": True, "uart_keys": ("ue_first",)},
         {"gyro_keys": GYRO_KEYS[:-1]},
         {"gyro_keys": (GYRO_KEYS[1], GYRO_KEYS[0], *GYRO_KEYS[2:])},
         {"dup_key": "spi_err"},

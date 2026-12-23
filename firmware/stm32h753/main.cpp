@@ -1,4 +1,5 @@
 #include "board_h753.hpp"
+#include "uart_rx.hpp"
 #include "core/dead_reckoning.hpp"
 #include "core/bench_sensors.hpp"
 #include <optional>
@@ -49,8 +50,7 @@ volatile uint32_t g_ring_hwm = 0U;  // DMA completion is the only writer
 volatile uint32_t g_tim2_kick_cycles = 0U;
 volatile uint32_t g_spi_errors = 0U;
 volatile uint32_t g_dma_errors = 0U;
-volatile uint32_t g_uart_rx_errors = 0U;
-volatile uint32_t g_uart_error_flags = 0U;
+volatile stm32h7::RxFaults g_rx_faults{};
 
 // No assumed mounting rotation or iron calibration. Populate only after a
 // mounted-pod calibration; raw chip-axis telemetry remains independent.
@@ -133,7 +133,7 @@ void send_sensor(const mav::HighresUpdate& update) noexcept {
 // original report timestamp and leave UART capacity for sensor and command traffic.
 struct MetricReport {
     struct Entry { const char* name; float value; };
-    static constexpr unsigned kCapacity = 37;
+    static constexpr unsigned kCapacity = 39;
     // Alternate 10/15 ms spacing. Finish with margin before the next snapshot.
     static_assert((kCapacity * 5U + 1U) / 2U < 100U);
     Entry entries[kCapacity]{};
@@ -228,17 +228,9 @@ extern "C" void DMA1_Stream0_IRQHandler() {
 // USART3 ISR (IRQ 39): full-duplex lock-free RX + TX feeding the 16-byte hardware FIFOs.
 extern "C" void USART3_IRQHandler() {
     auto* u = navpod::stm32h7::usart3();
-    const uint32_t isr = u->ISR;
-    if ((isr & 0x0FU) != 0U) {  // PE | FE | NE | ORE
-        const uint32_t errors = isr & 0x0FU;
-        g_uart_error_flags = g_uart_error_flags | errors;
-        u->ICR = errors;
-        g_uart_rx_errors = g_uart_rx_errors + 1U;
-    }
-    while ((u->ISR & (1U << 5U)) != 0U) {  // RXNE / RXFNE
-        const uint8_t b = static_cast<uint8_t>(u->RDR & 0xFFU);
+    navpod::stm32h7::drain_rx(*u, g_rx_faults, g_isr_ticks, [](uint8_t b) {
         (void)g_uart_rx_ring.push(b);
-    }
+    });
     if ((u->CR1 & (1U << 7U)) != 0U) {  // TXEIE / TXFNFIE armed
         while ((u->ISR & (1U << 7U)) != 0U) {  // TXE / TXFNF (16-byte hardware FIFO)
             uint8_t tx_b = 0U;
@@ -346,7 +338,7 @@ extern "C" void navpod_main() {
         send_statustext(3U, "NAVPOD: DMA NOT IDLE - RETRY");
         delay_ms(500U);
     }
-    send_statustext(6U, "NAVPOD: CAL DONE - TIM2 200Hz SENSOR V3.4");
+    send_statustext(6U, "NAVPOD: CAL DONE - TIM2 200Hz SENSOR V3.5");
 
     // 3. Foreground owns the parser and estimator; interrupts only publish inputs.
     DeadReckoning dr;
@@ -602,6 +594,12 @@ extern "C" void navpod_main() {
             }
             send_heartbeat();
             const auto report_us = timer_now_us();
+            // Copy four words only; never block the higher priority USART ISR
+            // on a pending TIM2 update or do float conversions while masked.
+            asm volatile("cpsid i" ::: "memory");
+            const stm32h7::RxFaults rx{g_rx_faults.count, g_rx_faults.flags,
+                                       g_rx_faults.first_tick, g_rx_faults.last_tick};
+            asm volatile("cpsie i" ::: "memory");
             metrics.snapshot(boot_ms, {
                 calibration[cal_index],
                 {"sens_state", static_cast<float>(health.diagnostic(report_us))},
@@ -621,14 +619,14 @@ extern "C" void navpod_main() {
                 {"ring_hwm",   static_cast<float>(g_ring_hwm)},
                 {"rx_ovr",     static_cast<float>(g_uart_rx_ring.overruns())},
                 {"tx_ovr",     static_cast<float>(g_uart_tx_ring.overruns())},
-                {"uart_err",   static_cast<float>(g_uart_rx_errors)},
+                {"uart_err",   static_cast<float>(rx.count)},
                 {"spi_err",    static_cast<float>(g_spi_errors)},
                 {"dma_err",    static_cast<float>(g_dma_errors)},
                 {"ew_nis",     spoof.last_nis()},
                 {"ew_state",   static_cast<float>(static_cast<uint8_t>(spoof.state()))},
                 {"spoof_us",   static_cast<float>(m_spoof.max_ns) * 1.0e-3f},
                 {"rx_frames",  static_cast<float>(rx_parser.stats().rx_frames)},
-                {"uart_flags", static_cast<float>(g_uart_error_flags)},
+                {"uart_flags", static_cast<float>(rx.flags)},
                 {"sens_skip", static_cast<float>(skipped_slots)},
                 {"rel_alt_m", height.fresh(report_us) ? baro.altitude_m : NAN},
                 {"mag_used", static_cast<float>(mag_updates)},
@@ -640,6 +638,8 @@ extern "C" void navpod_main() {
                 {"sens_err", static_cast<float>(sensor_errors)},
                 {"sens_max", static_cast<float>(sensor_max_us)},
                 {"i2c_last", static_cast<float>(sensors.last_error())},
+                {"ue_first",   static_cast<float>(rx.first_tick)},
+                {"ue_last",    static_cast<float>(rx.last_tick)},
                 {"wdg_kicks", static_cast<float>(wdg_policy.kicks())},
             });
             if (++cal_index == std::size(calibration)) cal_index = 0;
