@@ -58,7 +58,11 @@ python3 tools/hil_summary.py docs/bringup/11_hil_telemetry.jsonl.gz
 
 The capture contains timestamped events from the first run. Compare transmitted frames against the board counter delta, then inspect reporting gaps, peripheral errors and late completions. The [report](docs/bringup/11_hil_telemetry.md) also describes the reversed-order repeat.
 
-## Simulated source-selection test
+## Closed-loop regression
+
+[Bench results and replay](docs/bringup/14_closed_loop.md) — real MCU, simulated vehicle. Source selection, navigation and serial integrity have separate checks. A source switch is not a successful recovery.
+
+### Historical command-only test
 
 [Current run, firmware `2c07ed1`](docs/bringup/13_hil_failover_2c07ed1.txt) · [Historical run, `1e3485b`](docs/bringup/07_hil_sitl_spoof_failover.txt)
 
@@ -166,7 +170,7 @@ make -C firmware/stm32h753 flash
 
 - The core runs from the 64 MHz HSI oscillator. The PLL and an external reference are not configured. SPI and TIM2 both measured about 0.41% fast against the analyzer clock; neither clock is calibrated.
 - TIM2 starts each IMU read. The sensor runs at its own 416 Hz output rate and its data-ready pin is unused, so sample age within each read is not measured.
-- No independent watchdog yet.
+- IWDG1 is health-gated. The closed-loop recordings check advancing kicks, not watchdog expiry or reboot during failover.
 - Cold boots showed MCU RX framing errors. No growth during the measured steady windows; strict validation still fails on those boots. See the [reset comparison](docs/bringup/sensor-review.md#reset-results).
 - No absolute height or calibrated magnetic heading. Autopilot, GPS and optical-flow inputs are simulated.
 - Timing maxima are observed values from bench runs, not a worst-case analysis.

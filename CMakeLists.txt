@@ -71,6 +71,9 @@ set(NAVPOD_MONITOR_PYTHON "${CMAKE_SOURCE_DIR}/.venv/bin/python" CACHE FILEPATH
 if(EXISTS "${NAVPOD_MONITOR_PYTHON}")
     add_test(NAME sensor_wire COMMAND "${NAVPOD_MONITOR_PYTHON}"
         "${CMAKE_SOURCE_DIR}/tests/test_sensor_wire.py" $<TARGET_FILE:test_sensors>)
+    add_test(NAME hil_replay COMMAND "${CMAKE_COMMAND}" -E env
+        "NAVPOD_PARSER=$<TARGET_FILE:test_mavlink_v2>" "${NAVPOD_MONITOR_PYTHON}"
+        "${CMAKE_SOURCE_DIR}/tests/test_hil_gate.py")
 endif()
 
 # Optional microbenchmark target (uses Google Benchmark when libbenchmark-dev is installed)

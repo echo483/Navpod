@@ -349,6 +349,18 @@ void dump_hex_for_pymavlink_gate() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Replay the host-to-board byte stream, independent of UART timing and queues.
+    if (argc == 2 && std::strcmp(argv[1], "--replay") == 0) {
+        Parser parser;
+        Frame frame{};
+        for (int c = std::getchar(); c != EOF; c = std::getchar()) {
+            (void)parser.parse_byte(static_cast<uint8_t>(c), frame);
+        }
+        const auto& s = parser.stats();
+        std::printf("{\"accepted\":%u,\"crc_errors\":%u,\"incompat\":%u}\n",
+                    s.rx_frames, s.crc_errors, s.incompat_drops);
+        return std::ferror(stdin) ? 1 : 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--dump-hex") == 0) {
         dump_hex_for_pymavlink_gate();
         return 0;
