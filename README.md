@@ -177,4 +177,4 @@ make -C firmware/stm32h753 flash
 
 ## Next on the bench
 
-Compare cold and warm gyro bias acquisition, test watchdog recovery under controlled stalls, then characterize mounting and known motion before adding fusion.
+Validate the [UART and parser candidate](docs/bringup/15_uart_rx.md) on hardware. Separate cold boot, warm reset and first serial open before attributing framing errors. Repeat loaded HIL before treating host replay gains as board results.
