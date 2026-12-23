@@ -17,6 +17,20 @@ using namespace navpod::mav;
 
 namespace {
 
+void test_rx_drain() {
+    RxDrain rx;
+    rx.record(0, 0, 9999);
+    assert(rx.cycles_per_byte() == 0.0f && rx.peak_cycles == 0U);
+    rx.record(1, 0xfffffff0U, 16U);
+    assert(rx.peak_cycles == 32U && rx.budget_hits == 0U);
+    rx.record(63, 0, 96);
+    assert(rx.cycles_per_byte() == 2.0f && rx.budget_hits == 0U);
+    rx.record(64, 0, 64);
+    assert(rx.bytes == 128U && rx.peak_cycles == 96U && rx.budget_hits == 1U);
+    rx.close_window();
+    assert(rx.bytes == 0U && rx.peak_cycles == 0U && rx.cycles == 0U && rx.budget_hits == 1U);
+}
+
 void test_rx_faults() {
     struct Fifo {
         struct Status {
@@ -257,10 +271,11 @@ void test_full_pipeline_observability() {
 
 int main() {
     std::printf("Running test_metrics:\n");
+    test_rx_drain();
     test_rx_faults();
     test_release_timing();
     test_stage_histogram_and_percentiles();
     test_full_pipeline_observability();
-    std::printf("test_metrics: all 4 tests passed\n");
+    std::printf("test_metrics: all 5 tests passed\n");
     return 0;
 }

@@ -94,6 +94,11 @@ def summarize(frames):
         if not has_v34 or not timing.issubset(metrics):
             raise ValueError("incomplete UART fault timing")
         fixed_expected += len(timing)
+    profile = {"rx_hwm", "rx_max_us", "rx_n", "rx_cpb", "rx_budget", "rx_resync"}
+    if profile.intersection(metrics):
+        if not (profile | timing).issubset(metrics):
+            raise ValueError("incomplete RX profile")
+        fixed_expected += len(profile)
     gyro = {key: metrics.pop(key) for key in rot_keys if key in metrics}
     if monitor.invalid or len(metrics) != fixed_expected or len(reports) < 3:
         raise ValueError("invalid samples or incomplete V3.x telemetry")

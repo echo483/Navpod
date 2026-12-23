@@ -28,17 +28,25 @@ public:
 
     // Producer only (ISR / DMA callback)
     [[nodiscard]] bool push(const T& item) noexcept {
+        return push_depth(item) != 0U;
+    }
+
+    // Zero means rejected. Depth uses the tail already acquired for the space
+    // check: exact when the ISR preempts its consumer, an upper bound if a
+    // concurrent consumer advances. Never use it to reserve future space.
+    [[nodiscard]] std::size_t push_depth(const T& item) noexcept {
         const std::size_t h = head_.load(std::memory_order_relaxed);
         const std::size_t next = (h + 1U) & kMask;
 
-        if (next == tail_.load(std::memory_order_acquire)) {
+        const auto t = tail_.load(std::memory_order_acquire);
+        if (next == t) {
             overruns_.fetch_add(1U, std::memory_order_relaxed);
-            return false;
+            return 0U;
         }
 
         buf_[h] = item;
         head_.store(next, std::memory_order_release);
-        return true;
+        return (next - t) & kMask;
     }
 
     // Producer only. Publish all items together or reject the whole batch.

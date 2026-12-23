@@ -156,6 +156,8 @@ def _build_stationary_frames(*, gyro_keys=GYRO_KEYS, snapshots=12, dup_key=None,
 
 
 def check_v33_rotation():
+    keys = ("ue_first", "ue_last", "rx_hwm", "rx_max_us", "rx_n", "rx_cpb", "rx_budget", "rx_resync")
+    assert summarize(_build_stationary_frames(gyro_keys=BOOT_KEYS_V34, include_wdg=True, uart_keys=keys)) == []
     # Valid V3.4 (11-key rotation + wdg_kicks), V3.3 (10-key), and V3.2 (35-key) streams.
     assert summarize(_build_stationary_frames(gyro_keys=BOOT_KEYS_V34, snapshots=13, include_wdg=True)) == []
     assert "wdg_kicks: no progress" in summarize(
@@ -164,6 +166,7 @@ def check_v33_rotation():
     assert summarize(_build_stationary_frames(gyro_keys=())) == []
     # Missing key, out-of-order rotation, duplicate key, and changing diagnostic value must fail.
     bad_cases = (
+        {"gyro_keys": BOOT_KEYS_V34, "include_wdg": True, "uart_keys": keys[:-1]},
         {"gyro_keys": BOOT_KEYS_V34, "include_wdg": True, "uart_keys": ("ue_first",)},
         {"gyro_keys": GYRO_KEYS[:-1]},
         {"gyro_keys": (GYRO_KEYS[1], GYRO_KEYS[0], *GYRO_KEYS[2:])},

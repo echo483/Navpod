@@ -178,6 +178,7 @@ void test_truncated_prefix() {
         assert(!feed_all(p, a, cut, out));
         assert(feed_all(p, b, n, out) && out.seq == 42U);
         assert(p.stats().rx_frames == 1U && p.stats().rx_bytes == cut + n);
+        assert(p.stats().resync_frames == 1U);
         assert(p.stats().crc_errors == 1U);
     }
     // A corrupt payload or CRC may itself end in a false start. Follow it
@@ -200,6 +201,7 @@ void test_truncated_prefix() {
                                   253U, 1U, 1U, b, static_cast<uint8_t>(n));
     p.reset();
     assert(feed_all(p, envelope, len, out) && out.msgid == kMsgStatusText);
+    assert(p.stats().resync_frames == 0U);
     assert(p.stats().rx_frames == 1U);
     // Failed outer CRC must not publish an embedded, already complete frame.
     envelope[len - 1] ^= 1U;
@@ -408,8 +410,8 @@ int main(int argc, char** argv) {
         }
         if (emit) return std::ferror(stdin) ? 1 : 0;
         const auto& s = parser.stats();
-        std::printf("{\"accepted\":%u,\"crc_errors\":%u,\"incompat\":%u}\n",
-                    s.rx_frames, s.crc_errors, s.incompat_drops);
+        std::printf("{\"accepted\":%u,\"crc_errors\":%u,\"incompat\":%u,\"resync\":%u}\n",
+                    s.rx_frames, s.crc_errors, s.incompat_drops, s.resync_frames);
         return std::ferror(stdin) ? 1 : 0;
     }
     if (argc == 2 && std::strcmp(argv[1], "--dump-hex") == 0) {

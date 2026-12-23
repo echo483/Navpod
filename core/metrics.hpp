@@ -120,7 +120,28 @@ struct TxLinkStats {
     }
 };
 
+// Single foreground writer. DWT bracket includes interrupt preemption and
+// dispatch, excludes idle passes and WFI. Reset only the window at report.
+struct RxDrain {
+    static constexpr unsigned budget = 64U;
+    uint32_t peak_cycles{}, cycles{}, bytes{}, budget_hits{};
+
+    constexpr void record(unsigned n, uint32_t start, uint32_t end) noexcept {
+        if (n == 0U) return;
+        const auto elapsed = end - start;
+        if (elapsed > peak_cycles) peak_cycles = elapsed;
+        cycles += elapsed;  // disjoint drains over a nominal 500 ms at 64 MHz
+        bytes += n;
+        if (n == budget) ++budget_hits;
+    }
+    [[nodiscard]] constexpr float cycles_per_byte() const noexcept {
+        return bytes ? static_cast<float>(cycles) / static_cast<float>(bytes) : 0.0f;
+    }
+    constexpr void close_window() noexcept { peak_cycles = cycles = bytes = 0U; }
+};
+
 struct RxLinkStats {
+    uint32_t resync_frames{0U};
     uint64_t rx_bytes{0U};
     uint32_t rx_frames{0U};
     uint32_t crc_errors{0U};

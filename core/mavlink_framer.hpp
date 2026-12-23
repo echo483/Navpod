@@ -416,6 +416,7 @@ private:
     [[nodiscard]] bool finalize_frame(Frame& out) noexcept {
         const bool was_known = active_known_;
         const bool was_signed = has_signature_;
+        const bool recovered = tentative_;
         reset_fsm();
 
         if (!was_known) {
@@ -439,6 +440,7 @@ private:
         last_sysid_ = cur_frame_.sysid;
         last_compid_ = cur_frame_.compid;
 
+        if (recovered) ++stats_.resync_frames;  // Only CRC-valid completions.
         ++stats_.rx_frames;
         out = cur_frame_;
         return true;

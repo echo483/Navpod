@@ -13,6 +13,21 @@ static ImuSample make_sample(uint64_t ts_us) noexcept {
     return ImuSample{ts_us, 0.1f, -0.2f, 9.81f, 0.01f, -0.02f, 0.03f};
 }
 
+static void test_producer_depth() {
+    SpscRingBuffer<uint8_t, 4> rb;
+    uint8_t b{};
+    for (unsigned round = 0; round < 8U; ++round) {
+        assert(rb.push_depth(1) == 1U && rb.push_depth(2) == 2U);
+        assert(rb.pop(b) && b == 1U);
+        assert(rb.push_depth(3) == 2U && rb.push_depth(4) == rb.capacity());
+        assert(rb.push_depth(5) == 0U && rb.overruns() == round + 1U);
+        for (uint8_t expected = 2U; expected <= 4U; ++expected) {
+            assert(rb.pop(b) && b == expected);
+        }
+        assert(rb.empty());
+    }
+}
+
 static void test_initial_state() {
     SpscRingBuffer<ImuSample, 4> rb;
     assert(rb.empty());
@@ -155,11 +170,12 @@ static void test_concurrent_batches() {
 int main() {
     test_concurrent_batches();
     test_frame_publication();
+    test_producer_depth();
     test_initial_state();
     test_full_and_overruns();
     test_fifo_and_empty_pop();
     test_wraparound();
     test_concurrent_spsc();
-    std::printf("test_ring_buffer: all 7 tests passed\n");
+    std::printf("test_ring_buffer: all 8 tests passed\n");
     return 0;
 }

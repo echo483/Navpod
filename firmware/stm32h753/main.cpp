@@ -51,6 +51,7 @@ volatile uint32_t g_tim2_kick_cycles = 0U;
 volatile uint32_t g_spi_errors = 0U;
 volatile uint32_t g_dma_errors = 0U;
 volatile stm32h7::RxFaults g_rx_faults{};
+volatile uint32_t g_rx_peak{};  // ISR publishes; foreground exchanges under PRIMASK.
 
 // No assumed mounting rotation or iron calibration. Populate only after a
 // mounted-pod calibration; raw chip-axis telemetry remains independent.
@@ -129,13 +130,13 @@ void send_sensor(const mav::HighresUpdate& update) noexcept {
     if (n) usart3_write_async(g_tx_buf, n);
 }
 
-// Snapshot at 2 Hz, then enqueue one metric every 10–15 ms nominally. Preserve the
+// Snapshot at 2 Hz, then enqueue one metric every 10 ms nominally. Preserve the
 // original report timestamp and leave UART capacity for sensor and command traffic.
 struct MetricReport {
     struct Entry { const char* name; float value; };
-    static constexpr unsigned kCapacity = 39;
-    // Alternate 10/15 ms spacing. Finish with margin before the next snapshot.
-    static_assert((kCapacity * 5U + 1U) / 2U < 100U);
+    static constexpr unsigned kCapacity = 45;
+    static constexpr unsigned kSpacing = 2;
+    static_assert(kCapacity * kSpacing < 100U);
     Entry entries[kCapacity]{};
     unsigned next{kCapacity};
     uint32_t stamp{}, last_tick{};
@@ -150,7 +151,7 @@ struct MetricReport {
         next = 0;
     }
     void service(uint32_t tick) noexcept {
-        if (next == kCapacity || tick - last_tick < 2U + (next & 1U)) return;
+        if (next == kCapacity || tick - last_tick < kSpacing) return;
         last_tick = tick;
         const auto& e = entries[next++];
         send_named_float(stamp, e.name, e.value);
@@ -229,7 +230,8 @@ extern "C" void DMA1_Stream0_IRQHandler() {
 extern "C" void USART3_IRQHandler() {
     auto* u = navpod::stm32h7::usart3();
     navpod::stm32h7::drain_rx(*u, g_rx_faults, g_isr_ticks, [](uint8_t b) {
-        (void)g_uart_rx_ring.push(b);
+        const auto depth = static_cast<uint32_t>(g_uart_rx_ring.push_depth(b));
+        if (depth > g_rx_peak) g_rx_peak = depth;
     });
     if ((u->CR1 & (1U << 7U)) != 0U) {  // TXEIE / TXFNFIE armed
         while ((u->ISR & (1U << 7U)) != 0U) {  // TXE / TXFNF (16-byte hardware FIFO)
@@ -338,7 +340,7 @@ extern "C" void navpod_main() {
         send_statustext(3U, "NAVPOD: DMA NOT IDLE - RETRY");
         delay_ms(500U);
     }
-    send_statustext(6U, "NAVPOD: CAL DONE - TIM2 200Hz SENSOR V3.5");
+    send_statustext(6U, "NAVPOD: CAL DONE - TIM2 200Hz SENSOR V3.6");
 
     // 3. Foreground owns the parser and estimator; interrupts only publish inputs.
     DeadReckoning dr;
@@ -346,6 +348,7 @@ extern "C" void navpod_main() {
     BaroSample baro{};
     uint32_t mag_updates{}, skipped_slots{};
     SpoofDetector spoof;
+    RxDrain drain{};
     mav::Parser rx_parser;
     mav::Frame rx_frame{};
     GpsSample latest_gps{};
@@ -398,8 +401,9 @@ extern "C" void navpod_main() {
         // 3a. Drain USART3 RX ring (raw GPS_RAW_INT, body-frame OPTICAL_FLOW, ATTITUDE, COMMAND_ACK)
         uint8_t rx_byte = 0U;
         // Bound work per pass even if the ISR keeps refilling the RX ring.
-        constexpr unsigned kRxBudget = 64U;
-        for (unsigned i = 0U; i < kRxBudget && g_uart_rx_ring.pop(rx_byte); ++i) {
+        const uint32_t drain_start = dwt_cycles();
+        unsigned consumed = 0U;
+        for (; consumed < RxDrain::budget && g_uart_rx_ring.pop(rx_byte); ++consumed) {
             if (!rx_parser.parse_byte(rx_byte, rx_frame)) {
                 continue;
             }
@@ -483,6 +487,8 @@ extern "C" void navpod_main() {
                 }
             }
         }
+
+        if (consumed) drain.record(consumed, drain_start, dwt_cycles());
 
         // A failed acquisition produces no packet. Still service the 2 Hz report.
         const uint32_t tick = g_isr_ticks;
@@ -594,11 +600,13 @@ extern "C" void navpod_main() {
             }
             send_heartbeat();
             const auto report_us = timer_now_us();
-            // Copy four words only; never block the higher priority USART ISR
+            // Snapshot RX counters; never block the higher priority USART ISR
             // on a pending TIM2 update or do float conversions while masked.
             asm volatile("cpsid i" ::: "memory");
             const stm32h7::RxFaults rx{g_rx_faults.count, g_rx_faults.flags,
                                        g_rx_faults.first_tick, g_rx_faults.last_tick};
+            const uint32_t peak = g_rx_peak;
+            g_rx_peak = 0U;
             asm volatile("cpsie i" ::: "memory");
             metrics.snapshot(boot_ms, {
                 calibration[cal_index],
@@ -640,8 +648,15 @@ extern "C" void navpod_main() {
                 {"i2c_last", static_cast<float>(sensors.last_error())},
                 {"ue_first",   static_cast<float>(rx.first_tick)},
                 {"ue_last",    static_cast<float>(rx.last_tick)},
+                {"rx_hwm",    static_cast<float>(peak)},
+                {"rx_max_us", static_cast<float>(drain.peak_cycles) * (1.0e6f / kSysClkHz)},
+                {"rx_cpb",    drain.cycles_per_byte()},
+                {"rx_n",      static_cast<float>(drain.bytes)},
+                {"rx_budget", static_cast<float>(drain.budget_hits)},
+                {"rx_resync", static_cast<float>(rx_parser.stats().resync_frames)},
                 {"wdg_kicks", static_cast<float>(wdg_policy.kicks())},
             });
+            drain.close_window();
             if (++cal_index == std::size(calibration)) cal_index = 0;
         }
     }
