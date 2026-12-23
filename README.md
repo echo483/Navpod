@@ -177,4 +177,4 @@ make -C firmware/stm32h753 flash
 
 ## Next on the bench
 
-Validate the [UART and parser candidate](docs/bringup/15_uart_rx.md) on hardware. Separate cold boot, warm reset and first serial open before attributing framing errors. Repeat loaded HIL before treating host replay gains as board results.
+[v3.5 on silicon](docs/bringup/16_silicon.md): both matched UART replays counted all 2,282 intended valid frames. Strict attachment and simulated step navigation still failed. Measure RX queue depth and foreground drain time before optimizing the frame copy. Cold-start framing remains open.

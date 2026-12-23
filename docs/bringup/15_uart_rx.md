@@ -1,6 +1,6 @@
 # 15 · Separate UART framing from MAVLink framing
 
-**Status: host-tested firmware candidate, not flashed.** Rollback points: `f4e8d2b` keeps the original [HIL failures](14_closed_loop.md); `922c917` changes USART receive handling only; `4a6bfc3` also changes parser recovery. Neither historical captures nor verdicts were edited.
+**At this checkpoint: host-tested only.** See [16](16_silicon.md) for subsequent board measurements. Rollback points: `f4e8d2b` keeps the original [HIL failures](14_closed_loop.md); `922c917` changes USART receive handling only; `4a6bfc3` also changes parser recovery. Neither historical captures nor verdicts were edited.
 
 ## USART3: what the old board showed
 

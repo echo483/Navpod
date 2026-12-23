@@ -21,6 +21,53 @@ class Replay(unittest.TestCase):
     def setUpClass(cls):
         cls.step = recording("step")
 
+    def test_v35_live(self):
+        for case in ("flood", "step"):
+            result = evaluate(load(ROOT / "docs/bringup" / f"16_{case}.jsonl.gz"))
+            board = result["board"]
+            self.assertEqual(board["sent"], board["accepted"])
+            self.assertTrue(board["clean_boot_uart"])
+            self.assertIn("attachment discontinuity", result["failures"])
+            if case == "flood":
+                self.assertEqual(result["failures"], ["attachment discontinuity"])
+            else:
+                self.assertIn("step: failsafe", result["failures"])
+                self.assertIn("step: simulated excursion", result["failures"])
+
+    def test_v35_continuous_port(self):
+        # Offline verification only. TX indexes refer to the earlier flood recording.
+        source = [e for e in recording("flood") if e["event"] == "tx"]
+        expected = sum(e["n"] for e in source)
+        events = load(ROOT / "docs/bringup/16_exact.jsonl.gz")
+        self.assertEqual(events[-1]["event"], "end")
+        parser = mav.MAVLink(None)
+        parser.robust_parsing = True
+        counters, commands, writes = [], [], []
+        seq = None
+        for e in events:
+            if e["event"] == "phase" and e["name"] == "replay":
+                counters.append([])
+                writes.append([])
+            if e["event"] == "tx":
+                writes[-1].append(e["index"])
+            if e["event"] != "rx":
+                continue
+            for m in parser.parse_buffer(bytes.fromhex(e["wire"])) or []:
+                if not counters:  # Separate initial attachment from both trials.
+                    continue
+                self.assertNotEqual(m.get_type(), "BAD_DATA")
+                self.assertEqual((m.get_srcSystem(), m.get_srcComponent()), (1, 191))
+                if seq is not None:
+                    self.assertEqual(m.get_seq(), (seq + 1) % 256)
+                seq = m.get_seq()
+                if m.get_type() == "COMMAND_LONG" and m.command == 42007:
+                    commands.append(m.param1)
+                if m.get_type() == "NAMED_VALUE_FLOAT" and m.name == "rx_frames":
+                    counters[-1].append(m.value)
+        self.assertEqual(writes, [list(range(len(source)))] * 2)
+        self.assertEqual(commands, [2, 1, 2, 1])
+        self.assertEqual([r[-1] - r[0] for r in counters], [expected, expected])
+
     def test_ack_is_not_source(self):
         events = [e for e in self.step if e.get("mavpackettype") != "XKFS"]
         self.assertIn("step: XKFS core 0", evaluate(events)["failures"])
