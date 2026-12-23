@@ -10,6 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from hil_gate import CASES, evaluate, load, mav
+from rx_profile import profile
 
 
 def recording(case):
@@ -20,6 +21,22 @@ class Replay(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.step = recording("step")
+
+    def test_v36_rx_profiles(self):
+        for variant in ("wide", "compact"):
+            with self.subTest(variant=variant):
+                events = load(ROOT / "docs/bringup" / f"17_{variant}.jsonl.gz")
+                result = profile(events)
+                for row in result["replays"]:
+                    self.assertEqual(
+                        (row["bytes"], row["frames"], row["resync"]), (99698, 2282, 90)
+                    )
+                    self.assertEqual((row["budget"], row["peak_bytes"]), (0, 15))
+                    self.assertGreater(row["cycles_per_byte"], 0)
+                with self.assertRaisesRegex(ValueError, "incomplete pair"):
+                    profile(events[:-1])
+                with self.assertRaisesRegex(ValueError, "TX coverage"):
+                    profile([e for e in events if e.get("index") != 0])
 
     def test_v35_live(self):
         for case in ("flood", "step"):

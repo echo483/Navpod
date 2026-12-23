@@ -1,0 +1,29 @@
+diff --git a/core/mavlink_framer.hpp b/core/mavlink_framer.hpp
+index 2a98136..bb18a55 100644
+--- a/core/mavlink_framer.hpp
++++ b/core/mavlink_framer.hpp
+@@ -146,5 +146,5 @@ struct Frame {
+     uint8_t seq;
+     uint8_t len;  // trimmed wire length (tail zero-padded in payload[] on RX)
+-    std::array<uint8_t, kMaxPayloadBytes> payload;
++    std::array<uint8_t, lookup_meta(kMsgHighresImu).full_len + kCrcBytes> payload;
+ };
+
+@@ -344,5 +344,5 @@ private:
+             return false;
+         }
+-        if (meta.known && len > meta.full_len) {
++        if (meta.known && (len > meta.full_len || meta.full_len + kCrcBytes > cur_frame_.payload.size())) {
+             ++stats_.crc_errors;
+             reject_header();
+diff --git a/firmware/stm32h753/main.cpp b/firmware/stm32h753/main.cpp
+index 93c1592..de0b2bf 100644
+--- a/firmware/stm32h753/main.cpp
++++ b/firmware/stm32h753/main.cpp
+@@ -341,5 +341,5 @@ extern "C" void navpod_main() {
+         delay_ms(500U);
+     }
+-    send_statustext(6U, "NAVPOD: CAL DONE - TIM2 200Hz SENSOR V3.6");
++    send_statustext(6U, "NAVPOD: CAL DONE - TIM2 200Hz SENSOR V3.6B");
+
+     // 3. Foreground owns the parser and estimator; interrupts only publish inputs.

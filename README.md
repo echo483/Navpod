@@ -145,6 +145,9 @@ TIM2 → SPI1 DMA → IMU ring → foreground DR (200 Hz) → IMU telemetry (20 
 python3 -m venv .venv
 .venv/bin/python -m pip install pyserial==3.5 pymavlink==2.4.50
 
+# 0. One-command offline verification (Debug ASan/UBSan, Release, recorded HIL replay, ARM build & DMA layout)
+bash tools/verify.sh
+
 # 1. Host tests (ASan + UBSan) and microbenchmarks
 cmake -S . -B build -G Ninja
 cmake --build build
@@ -177,4 +180,4 @@ make -C firmware/stm32h753 flash
 
 ## Next on the bench
 
-[v3.5 on silicon](docs/bringup/16_silicon.md): both matched UART replays counted all 2,282 intended valid frames. Strict attachment and simulated step navigation still failed. Measure RX queue depth and foreground drain time before optimizing the frame copy. Cold-start framing remains open.
+[v3.6 RX profiling on silicon](docs/bringup/17_rx_profile.md): matched A/B hardware replays (99,698 B corrupt flood) peaked at 15/511 B in the SPSC RX ring with 0 budget hits; keeping the 255 B `Frame::payload` and 64 B budget. Next: Kalman state estimation and dynamic-flight HIL (turns, acceleration, non-hover trajectories); cold-start framing remains open.
