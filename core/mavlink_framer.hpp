@@ -214,7 +214,7 @@ static_assert(std::is_trivially_copyable_v<Frame>);
 }
 
 // ============================================================================
-// Streaming Byte-at-a-Time MAVLink v2 Parser (O(1)/byte, zero heap, DMA-safe)
+// Streaming MAVLink v2 parser (zero heap; bounded suffix search on CRC failure)
 // ============================================================================
 class Parser {
 public:
@@ -302,6 +302,24 @@ private:
         sig_remaining_ = 0U;
         active_known_ = false;
         has_signature_ = false;
+        tentative_ = false;
+    }
+
+    // A speculative short prefix can straddle the *real* next marker. Do
+    // not let a bogus unknown length consume the following good packet.
+    void reject_header() noexcept {
+        reset_fsm();
+        for (std::size_t i = 0; i < hdr_.size(); ++i) {
+            if (hdr_[i] != kStxV2) continue;
+            crc_ = kX25InitCrc;
+            for (std::size_t j = i + 1; j < hdr_.size(); ++j) {
+                hdr_[hdr_idx_++] = hdr_[j];
+                crc_accumulate(hdr_[j], crc_);
+            }
+            state_ = State::Header;
+            tentative_ = true;
+            break;
+        }
     }
 
     [[nodiscard]] bool on_header_complete() noexcept {
@@ -316,14 +334,18 @@ private:
 
         if ((incompat & static_cast<uint8_t>(~kIncompatFlagSigned)) != 0U) {
             ++stats_.incompat_drops;
-            reset_fsm();
+            reject_header();
             return false;
         }
 
         const MsgMeta meta = lookup_meta(msgid);
+        if (tentative_ && !meta.known) {
+            reject_header();
+            return false;
+        }
         if (meta.known && len > meta.full_len) {
             ++stats_.crc_errors;
-            reset_fsm();
+            reject_header();
             return false;
         }
 
@@ -349,8 +371,51 @@ private:
         return false;
     }
 
+    // Only after rejecting a known unsigned frame: the next STX may already
+    // be in the consumed payload or CRC. Retain ONE incomplete known prefix.
+    // No recursion, nested packet delivery, replay queue or RX double-counting.
+    void recover_suffix() noexcept {
+        auto* bytes = cur_frame_.payload.data();
+        const std::size_t n = cur_frame_.len;
+        if (n + kCrcBytes > cur_frame_.payload.size()) return;
+        put_u16_le(bytes + n, rx_crc_);
+        for (std::size_t i = 0; i < n + kCrcBytes; ++i) {
+            if (bytes[i] != kStxV2) continue;
+            const auto* start = bytes + i;
+            const auto size = n + kCrcBytes - i;
+            if (size >= 3U && start[2] != 0U) continue;
+            if (size >= kHeaderBytes) {
+                const auto id = static_cast<uint32_t>(start[7]) |
+                                (static_cast<uint32_t>(start[8]) << 8U) |
+                                (static_cast<uint32_t>(start[9]) << 16U);
+                const auto meta = lookup_meta(id);
+                if (!meta.known || start[1] > meta.full_len ||
+                    size >= kHeaderBytes + start[1] + kCrcBytes) continue;
+            }
+            crc_ = kX25InitCrc;
+            for (std::size_t j = 1; j < size && j < kHeaderBytes; ++j) {
+                hdr_[hdr_idx_++] = start[j];
+                crc_accumulate(start[j], crc_);
+            }
+            state_ = State::Header;
+            tentative_ = true;
+            if (size < kHeaderBytes) return;
+            const auto tail = size - kHeaderBytes;
+            const auto body = tail > start[1] ? start[1] : tail;
+            if (tail > body) rx_crc_ = start[kHeaderBytes + body];
+            // Move before on_header_complete zero-pads the new payload.
+            std::memmove(bytes, start + kHeaderBytes, body);
+            (void)on_header_complete();
+            for (std::size_t j = 0; j < body; ++j) crc_accumulate(bytes[j], crc_);
+            pay_idx_ = static_cast<uint8_t>(body);
+            if (body == cur_frame_.len) state_ = tail > body ? State::CrcHi : State::CrcLo;
+            return;
+        }
+    }
+
     [[nodiscard]] bool finalize_frame(Frame& out) noexcept {
         const bool was_known = active_known_;
+        const bool was_signed = has_signature_;
         reset_fsm();
 
         if (!was_known) {
@@ -361,6 +426,7 @@ private:
         crc_accumulate(active_crc_extra_, crc_);
         if (rx_crc_ != crc_) {
             ++stats_.crc_errors;
+            if (!was_signed) recover_suffix();
             return false;
         }
 
@@ -387,6 +453,7 @@ private:
     uint16_t rx_crc_{0U};
     uint8_t active_crc_extra_{0U};
     bool active_known_{false};
+    bool tentative_{false};
     bool has_signature_{false};
 
     Frame cur_frame_{};

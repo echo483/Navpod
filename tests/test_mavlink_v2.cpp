@@ -165,6 +165,50 @@ void test_adversarial_resync_and_crc() {
 }
 
 // Test 3: Sequence wraparound (254 -> 255 -> 0 -> 1) and packet-drop counting
+// A partial ATTITUDE immediately followed by a valid ATTITUDE, no idle gap.
+void test_truncated_prefix() {
+    Parser p;
+    Frame out{};
+    uint8_t a[kMaxFrameBytes]{}, b[kMaxFrameBytes]{};
+    const MsgAttitude att{1234U, 0.05f, -0.1f, 1.57f, 0.1f, 0.2f, 0.3f};
+    const auto n = encode_attitude(a, sizeof(a), 41U, 1U, 1U, att);
+    assert(n == 40U && encode_attitude(b, sizeof(b), 42U, 1U, 1U, att) == n);
+    for (std::size_t cut = 10; cut < n; ++cut) {
+        p.reset();
+        assert(!feed_all(p, a, cut, out));
+        assert(feed_all(p, b, n, out) && out.seq == 42U);
+        assert(p.stats().rx_frames == 1U && p.stats().rx_bytes == cut + n);
+        assert(p.stats().crc_errors == 1U);
+    }
+    // A corrupt payload or CRC may itself end in a false start. Follow it
+    // immediately with a good frame, including sequence 253 (a legal FD).
+    const MsgAttitude integral{123U, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+    assert(encode_attitude(a, sizeof(a), 0U, 1U, 1U, integral) == n);
+    assert(encode_attitude(b, sizeof(b), 253U, 1U, 1U, integral) == n);
+    for (std::size_t i = kHeaderBytes; i < n; ++i) {
+        p.reset();
+        const auto saved = a[i];
+        a[i] = kStxV2;
+        assert(!feed_all(p, a, n, out));
+        a[i] = saved;
+        assert(feed_all(p, b, n, out) && out.seq == 253U);
+        assert(p.stats().rx_frames == 1U);
+    }
+    // A valid envelope wins even with a complete frame in its payload.
+    uint8_t envelope[kMaxFrameBytes]{};
+    const auto len = encode_frame(envelope, sizeof(envelope), kMsgStatusText,
+                                  253U, 1U, 1U, b, static_cast<uint8_t>(n));
+    p.reset();
+    assert(feed_all(p, envelope, len, out) && out.msgid == kMsgStatusText);
+    assert(p.stats().rx_frames == 1U);
+    // Failed outer CRC must not publish an embedded, already complete frame.
+    envelope[len - 1] ^= 1U;
+    p.reset();
+    assert(!feed_all(p, envelope, len, out));
+    assert(feed_all(p, b, n, out) && out.seq == 253U);
+    assert(p.stats().rx_frames == 1U);
+}
+
 void test_sequence_tracking_and_wrap() {
     Parser p;
     Frame rx{};
@@ -350,12 +394,19 @@ void dump_hex_for_pymavlink_gate() {
 
 int main(int argc, char** argv) {
     // Replay the host-to-board byte stream, independent of UART timing and queues.
-    if (argc == 2 && std::strcmp(argv[1], "--replay") == 0) {
+    const bool emit = argc == 2 && std::strcmp(argv[1], "--accepted") == 0;
+    if (emit || (argc == 2 && std::strcmp(argv[1], "--replay") == 0)) {
         Parser parser;
         Frame frame{};
         for (int c = std::getchar(); c != EOF; c = std::getchar()) {
-            (void)parser.parse_byte(static_cast<uint8_t>(c), frame);
+            if (parser.parse_byte(static_cast<uint8_t>(c), frame) && emit) {
+                uint8_t encoded[kMaxFrameBytes]{};
+                const auto n = encode_frame(encoded, sizeof(encoded), frame.msgid, frame.seq,
+                                            frame.sysid, frame.compid, frame.payload.data(), frame.len);
+                if (!n || std::fwrite(encoded, 1U, n, stdout) != n) return 1;
+            }
         }
+        if (emit) return std::ferror(stdin) ? 1 : 0;
         const auto& s = parser.stats();
         std::printf("{\"accepted\":%u,\"crc_errors\":%u,\"incompat\":%u}\n",
                     s.rx_frames, s.crc_errors, s.incompat_drops);
@@ -369,8 +420,9 @@ int main(int argc, char** argv) {
     std::printf("Running test_mavlink_v2:\n");
     test_spec_vectors_and_roundtrip();
     test_adversarial_resync_and_crc();
+    test_truncated_prefix();
     test_sequence_tracking_and_wrap();
     test_full_navpod_wire_pipeline();
-    std::printf("test_mavlink_v2: all 4 tests passed\n");
+    std::printf("test_mavlink_v2: all 5 tests passed\n");
     return 0;
 }

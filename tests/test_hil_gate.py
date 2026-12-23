@@ -90,8 +90,19 @@ class Replay(unittest.TestCase):
             )
             stats = json.loads(raw)
             board = evaluate(events)["board"]
-            self.assertLessEqual(board["accepted"], stats["accepted"])
-            self.assertLessEqual(stats["accepted"], board["sent"])
+            self.assertEqual(stats["accepted"], board["sent"])
+            expected = bytearray()
+            for event in events:
+                if event["event"] != "tx":
+                    continue
+                data = bytes.fromhex(event["wire"])
+                if event["kind"] == "burst":
+                    data = data[data[1] + 12 + 10 + 13 :]
+                expected.extend(data)
+            actual = subprocess.check_output(
+                [os.environ["NAVPOD_PARSER"], "--accepted"], input=wire
+            )
+            self.assertTrue(actual == expected, f"{case}: accepted stream differs")
             if case == "flood":
                 # Remove just the truncated prefix, preserving CRC and incompat faults.
                 control = bytearray()
